@@ -3,8 +3,8 @@
 // Required for using M_PI_2 in MSVC.
 #define _USE_MATH_DEFINES
 #include <cmath>
-#include <numeric>
 #include <sstream>
+#include <numeric>
 
 #include "doctest/doctest.h"
 
