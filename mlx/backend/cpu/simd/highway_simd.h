@@ -285,7 +285,13 @@ struct Simd {
         !highway_detail::is_half_v<T> && !highway_detail::is_half_v<U> &&
         !std::is_same_v<T, bool> && !std::is_same_v<U, bool> &&
         sizeof(T) == sizeof(U)) {
-      value = hn::ConvertTo(D(), other.value);
+      if constexpr (is_float_to_int_cast_v<T, U>) {
+        // ConvertTo saturates. Its result for NaN depends on the target.
+        value = hn::ConvertTo(
+            D(), hn::IfThenZeroElse(hn::IsNaN(other.value), other.value));
+      } else {
+        value = hn::ConvertTo(D(), other.value);
+      }
     } else if constexpr (std::is_same_v<U, bool>) {
       const D d;
       value = hn::IfThenElse(
@@ -297,7 +303,7 @@ struct Simd {
       alignas(64) T tmp_out[N];
       other.store(tmp_in);
       for (int i = 0; i < N; ++i) {
-        tmp_out[i] = static_cast<T>(tmp_in[i]);
+        tmp_out[i] = saturating_cast<T>(tmp_in[i]);
       }
       value = load(tmp_out).value;
     }
@@ -1045,6 +1051,17 @@ MLX_HIGHWAY_TRANSCENDENTAL(sinh, sinh)
 MLX_HIGHWAY_TRANSCENDENTAL(tan, tan)
 MLX_HIGHWAY_TRANSCENDENTAL(tanh, tanh)
 #undef MLX_HIGHWAY_TRANSCENDENTAL
+
+// Conversion of a value that is known to fit in To, without a range test.
+// The vector form of convert_in_range in base_simd.h.
+template <
+    typename To,
+    typename T,
+    int N,
+    highway_detail::EnableIfVector<N> = 0>
+inline Simd<To, N> convert_in_range(Simd<T, N> v) {
+  return Simd<To, N>(v);
+}
 
 } // namespace mlx::core::simd
 HWY_AFTER_NAMESPACE();
