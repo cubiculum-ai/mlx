@@ -136,7 +136,7 @@ void binary_op_dispatch_dims(
     const T* b,
     U* out,
     int dim,
-    int size,
+    size_t size,
     const Shape& shape,
     const Strides& a_strides,
     const Strides& b_strides,
@@ -532,6 +532,7 @@ void binary_int_op_cpu(
     switch (out.dtype()) {
       case bool_:
         binary_op<bool, Op>(a, b, out, bopt);
+        break;
       case uint8:
         binary_op<uint8_t, Op>(a, b, out, bopt);
         break;
