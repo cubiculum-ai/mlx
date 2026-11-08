@@ -2,6 +2,7 @@
 #if defined(MLX_USE_HIGHWAY_KERNELS)
 // #3019's quantized.cpp: builds without Highway compile quantized.cpp instead.
 
+#include <cstring>
 #include <array>
 #include <memory>
 #include <vector>
@@ -172,7 +173,8 @@ static inline T dequantize_scale(uint8_t s) {
       uint16_t i;
     };
     FOrI out;
-    out.i = (s == 0 ? 0x40 : (static_cast<uint16_t>(s) << 7));
+    out.i = (s == 0) ? 0x40
+                     : (s == 0xFF ? 0x7FC0 : (static_cast<uint16_t>(s) << 7));
     return static_cast<T>(out.f);
   }
 }
@@ -2387,9 +2389,31 @@ void quantize_dequantize_fp_dispatch(
   }
 }
 
+// An empty output has no work, and K = 0 gives an empty sum, which is 0.
+// Return true when this has set out.
+bool empty_qmm_cpu(const array& x, array& out, Stream stream) {
+  if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
+    return true;
+  }
+  if (x.shape(-1) != 0) {
+    return false;
+  }
+  out.set_data(allocator::malloc(out.nbytes()));
+  auto& encoder = cpu::get_command_encoder(stream);
+  encoder.set_output_array(out);
+  encoder.dispatch([out_ptr = out.data<void>(), nbytes = out.nbytes()]() {
+    std::memset(out_ptr, 0, nbytes);
+  });
+  return true;
+}
+
 } // namespace
 
 void QuantizedMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
+  if (empty_qmm_cpu(inputs[0], out, stream())) {
+    return;
+  }
   auto& x_pre = inputs[0];
   auto& w_pre = inputs[1];
   auto& scales_pre = inputs[2];
@@ -2443,6 +2467,9 @@ void QuantizedMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
 }
 
 void GatherQMM::eval_cpu(const std::vector<array>& inputs, array& out) {
+  if (empty_qmm_cpu(inputs[0], out, stream())) {
+    return;
+  }
   auto& x_pre = inputs[0];
   auto& w_pre = inputs[1];
   auto& scales_pre = inputs[2];
@@ -2711,6 +2738,9 @@ void fast::ConvertFP8::eval_cpu(
 }
 
 void QQMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
+  if (empty_qmm_cpu(inputs[0], out, stream())) {
+    return;
+  }
   // No path here quantizes w; quantized.cpp raises the same error.
   if (inputs[1].dtype() != uint32) {
     throw std::runtime_error("[QQMatmul] NYI for the general case");
