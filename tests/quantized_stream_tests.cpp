@@ -122,38 +122,6 @@ TEST_CASE("test mixed affine gather storage follows the selected consumer") {
   }
 }
 
-TEST_CASE("test explicit gather lhs indices preserve mixed vector dispatch") {
-  if (!is_available(Device::gpu) || !metal::is_available()) {
-    return;
-  }
-  auto stream = new_stream(Device::gpu);
-  auto x = ones({16, 1, 512}, bfloat16, stream);
-  auto w = zeros({2, 8, 64}, uint32, stream);
-  auto scales = zeros({2, 8, 8}, float16, stream);
-  auto biases = full({2, 8, 8}, 0.03125f, float16, stream);
-  auto lhs = arange(16, uint32, stream);
-  auto rhs = zeros({16}, uint32, stream);
-  auto output = gather_qmm(
-      x,
-      w,
-      scales,
-      biases,
-      lhs,
-      rhs,
-      true,
-      64,
-      4,
-      "affine",
-      std::nullopt,
-      true,
-      stream);
-  CHECK(output.dtype() == bfloat16);
-  CHECK(array_equal(
-            output, full({16, 1, 8}, 16.0f, bfloat16, stream), false, stream)
-            .item<bool>());
-  synchronize(stream);
-}
-
 namespace {
 
 // bf16 x with f16 biases and, by default, f16 scales, in the mixed path's
@@ -363,6 +331,38 @@ TEST_CASE("test int16 scales with f16 biases promote") {
       CHECK(array_equal(g, ref, false, cpu).item<bool>());
     }
   }
+}
+
+TEST_CASE("test explicit gather lhs indices preserve mixed vector dispatch") {
+  if (!is_available(Device::gpu) || !metal::is_available()) {
+    return;
+  }
+  auto stream = new_stream(Device::gpu);
+  auto x = ones({16, 1, 512}, bfloat16, stream);
+  auto w = zeros({2, 8, 64}, uint32, stream);
+  auto scales = zeros({2, 8, 8}, float16, stream);
+  auto biases = full({2, 8, 8}, 0.03125f, float16, stream);
+  auto lhs = arange(16, uint32, stream);
+  auto rhs = zeros({16}, uint32, stream);
+  auto output = gather_qmm(
+      x,
+      w,
+      scales,
+      biases,
+      lhs,
+      rhs,
+      true,
+      64,
+      4,
+      "affine",
+      std::nullopt,
+      true,
+      stream);
+  CHECK(output.dtype() == bfloat16);
+  CHECK(array_equal(
+            output, full({16, 1, 8}, 16.0f, bfloat16, stream), false, stream)
+            .item<bool>());
+  synchronize(stream);
 }
 
 TEST_CASE("test affine quantized matmul casts preserve explicit stream") {
