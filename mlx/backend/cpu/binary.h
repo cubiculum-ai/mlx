@@ -135,7 +135,7 @@ void binary_op_dispatch_dims(
   ContiguousIterator a_it(shape, a_strides, dim - 3);
   ContiguousIterator b_it(shape, b_strides, dim - 3);
   auto stride = out_strides[dim - 4];
-  for (size_t elem = 0; elem < size; elem += stride) {
+  for (int64_t elem = 0; elem < size; elem += stride) {
     binary_op_dims<T, U, Op, 3, Strided>(
         a + a_it.loc,
         b + b_it.loc,
