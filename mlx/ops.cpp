@@ -4768,6 +4768,18 @@ void validate_global_scale(
   }
 }
 
+namespace {
+
+// The CPU kernels and Metal's qmv kernels read bf16 x with f16 scales and
+// biases. CUDA's qmv reads them as the output type, so CUDA promotes. The
+// CPU shares Metal's shape conditions so the output dtype matches.
+bool reads_mixed_bf16_f16(const Stream& s) {
+  return s.device == Device::cpu ||
+      (s.device == Device::gpu && metal::is_available());
+}
+
+} // namespace
+
 array quantized_matmul(
     const array& x,
     const array& w,
@@ -4794,9 +4806,9 @@ array quantized_matmul(
     return !(value && value[0] == '1' && value[1] == '\0');
   }();
   const bool mixed_bf16_f16_qmv = qmode == QuantizationMode::Affine &&
-      transpose && x.dtype() == bfloat16 && dtype == float16 && biases &&
-      biases->dtype() == float16 && group_size == 64 &&
-      (bits == 4 || bits == 8 ||
+      transpose && x.dtype() == bfloat16 && scales.dtype() == float16 &&
+      biases && biases->dtype() == float16 && group_size == 64 &&
+      (((bits == 4 || bits == 8) && reads_mixed_bf16_f16(to_stream(s))) ||
        (bits == 6 && mixed_q6_enabled && to_stream(s).device == Device::gpu &&
         metal::is_available())) &&
       x.size() / x.shape(-1) == 1 && w_inner_dims % 512 == 0 &&
@@ -5050,10 +5062,10 @@ affine_quantize(const array& w, int group_size, int bits, StreamOrDevice s_) {
     throw std::invalid_argument(msg.str());
   }
 
-  if (bits < 2 || bits > 8 || bits == 7) {
+  if (bits < 1 || bits > 8 || bits == 7) {
     std::ostringstream msg;
     msg << "[quantize] The requested number of bits " << bits
-        << " is not supported. The supported bits are 2, 3, 4, 5, 6 and 8.";
+        << " is not supported. The supported bits are 1, 2, 3, 4, 5, 6 and 8.";
     throw std::invalid_argument(msg.str());
   }
 
@@ -5074,14 +5086,22 @@ affine_quantize(const array& w, int group_size, int bits, StreamOrDevice s_) {
     w_max = astype(w_max, float32, s);
     w_min = astype(w_min, float32, s);
 
-    array mask = greater(abs(w_min, s), abs(w_max, s), s);
-    array scales =
-        maximum(divide(subtract(w_max, w_min, s), n_bins, s), eps, s);
-    scales = where(mask, scales, negative(scales, s), s);
-    array edge = where(mask, w_min, w_max, s);
-    array q0 = round(divide(edge, scales, s), s);
-    scales = where(not_equal(q0, zero, s), divide(edge, q0, s), scales);
-    array biases = where(equal(q0, zero, s), zero, edge, s);
+    array scales(0, float32);
+    array biases(0, float32);
+
+    if (bits == 1) {
+      // Affine 1-bit: bit 0 -> w_min, bit 1 -> w_max
+      scales = maximum(subtract(w_max, w_min, s), eps, s);
+      biases = w_min;
+    } else {
+      array mask = greater(abs(w_min, s), abs(w_max, s), s);
+      scales = maximum(divide(subtract(w_max, w_min, s), n_bins, s), eps, s);
+      scales = where(mask, scales, negative(scales, s), s);
+      array edge = where(mask, w_min, w_max, s);
+      array q0 = round(divide(edge, scales, s), s);
+      scales = where(not_equal(q0, zero, s), divide(edge, q0, s), scales);
+      biases = where(equal(q0, zero, s), zero, edge, s);
+    }
 
     packed_w = pack_and_quantize(packed_w, scales, biases, bits, s);
 
@@ -5625,8 +5645,9 @@ array gather_qmm(
   std::tie(lhs_indices, rhs_indices) =
       broadcast_arrays(lhs_indices, rhs_indices, s);
 
-  // Match GatherQMM::eval_gpu: only Metal's vector consumer supports mixed
-  // BF16/F16 storage. Sorted matrix rows need normal dtype promotion.
+  // The CPU kernels and Metal's vector kernels read bf16 x with f16 scales
+  // and biases. Metal's matrix kernel for sorted rows does not, so sorted rows
+  // promote on every device and the output dtype does not depend on it.
   const auto experts = std::accumulate(
       w.shape().begin(),
       w.shape().end() - 2,
@@ -5635,12 +5656,12 @@ array gather_qmm(
   const bool sorted_rhs_matrix = sorted_indices && !lhs_indices_ &&
       x.shape(-2) == 1 && rhs_indices.size() >= 16 && experts > 0 &&
       rhs_indices.size() / experts >= 4;
-  const bool mixed_bf16_f16_qmv = to_stream(s).device == Device::gpu &&
-      metal::is_available() && !sorted_rhs_matrix &&
-      qmode == QuantizationMode::Affine && transpose && x.dtype() == bfloat16 &&
-      out_type == float16 && biases && biases->dtype() == float16 &&
-      group_size == 64 && (bits == 4 || bits == 8) && x.shape(-2) == 1 &&
-      w_inner_dims % 512 == 0 && w_outer_dims % 8 == 0;
+  const bool mixed_bf16_f16_qmv = reads_mixed_bf16_f16(to_stream(s)) &&
+      !sorted_rhs_matrix && qmode == QuantizationMode::Affine && transpose &&
+      x.dtype() == bfloat16 && scales.dtype() == float16 && biases &&
+      biases->dtype() == float16 && group_size == 64 &&
+      (bits == 4 || bits == 8) && x.shape(-2) == 1 && w_inner_dims % 512 == 0 &&
+      w_outer_dims % 8 == 0;
   if (qmode == QuantizationMode::Affine) {
     out_type =
         mixed_bf16_f16_qmv ? x.dtype() : promote_types(x.dtype(), out_type);
