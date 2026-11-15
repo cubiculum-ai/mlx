@@ -783,3 +783,30 @@ TEST_CASE("test layer norm vjp bias grad race") {
   }
   CHECK(worst <= 1e-5);
 }
+
+TEST_CASE("test gated delta update on the gpu with a gate per channel") {
+  // A gate of shape [B, T, Hv, Dk] decays each channel of the state on its own.
+  if (!metal::is_available()) {
+    return;
+  }
+  int B = 1, T = 5, H = 16, Dk = 128, Dv = 128;
+  auto keys = random::split(random::key(7), 6);
+  auto normal = [&](Shape shape, int i) {
+    auto key = reshape(slice(keys, {i, 0}, {i + 1, 2}), {2});
+    return random::normal(shape, float32, 0.0f, 1.0f, key);
+  };
+  auto q = normal({B, T, H, Dk}, 0);
+  auto k = normal({B, T, H, Dk}, 1);
+  k = k / sqrt(sum(square(k), -1, true));
+  auto v = normal({B, T, H, Dv}, 2);
+  auto beta = sigmoid(normal({B, T, H}, 3));
+  for (auto g : {sigmoid(normal({B, T, H}, 4)), sigmoid(normal({B, T, H, Dk}, 5))}) {
+    CAPTURE(g.ndim());
+    auto gpu = fast::gated_delta_update(
+        q, k, v, g, beta, std::nullopt, std::nullopt, Device::gpu);
+    auto cpu = fast::gated_delta_update(
+        q, k, v, g, beta, std::nullopt, std::nullopt, Device::cpu);
+    CHECK(allclose(gpu[0], cpu[0], 1e-4, 1e-4).item<bool>());
+    CHECK(allclose(gpu[1], cpu[1], 1e-4, 1e-4).item<bool>());
+  }
+}
