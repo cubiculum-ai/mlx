@@ -1,9 +1,9 @@
 // Copyright © 2023 Apple Inc.
 #include <cassert>
+#include <climits>
 #include <cmath>
 #include <limits>
 #include <sstream>
-#include <climits>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -737,6 +737,21 @@ TEST_CASE("test siblings circular references released by overwrite") {
   CHECK(tracker.expired());
 }
 
+TEST_CASE("test assigning a sibling over the last reference keeps the cycle") {
+  array key({1, 2});
+  auto splits = split(key, 2);
+  // Leave one output as the last outside reference to the pair, then assign
+  // its sibling over it. The sibling is reachable only through the array
+  // being replaced, so it has to be held before the old descriptor is
+  // checked: checked first, the pair looks unreferenced, its cycle is broken
+  // and the sibling list the new value lives in is freed before it is read.
+  array last = splits[0];
+  splits.clear();
+  last = last.siblings()[0];
+  REQUIRE_EQ(last.siblings().size(), 1);
+  CHECK(array_equal(last, array({2})).item<bool>());
+}
+
 namespace {
 
 template <typename T>
@@ -1094,21 +1109,6 @@ TEST_CASE("test array construction from float to integer matches astype") {
     check_init_matches_astype<double, T>(rows_as<double>(rows, 0).first);
     check_init_matches_astype<complex64_t, T>(complex_rows(rows, 0).first);
   });
-}
-
-TEST_CASE("test assigning a sibling over the last reference keeps the cycle") {
-  array key({1, 2});
-  auto splits = split(key, 2);
-  // Leave one output as the last outside reference to the pair, then assign
-  // its sibling over it. The sibling is reachable only through the array
-  // being replaced, so it has to be held before the old descriptor is
-  // checked: checked first, the pair looks unreferenced, its cycle is broken
-  // and the sibling list the new value lives in is freed before it is read.
-  array last = splits[0];
-  splits.clear();
-  last = last.siblings()[0];
-  REQUIRE_EQ(last.siblings().size(), 1);
-  CHECK(array_equal(last, array({2})).item<bool>());
 }
 
 TEST_CASE("test unaligned scalar item") {

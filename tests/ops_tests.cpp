@@ -3,8 +3,8 @@
 // Required for using M_PI_2 in MSVC.
 #define _USE_MATH_DEFINES
 #include <cmath>
-#include <sstream>
 #include <numeric>
+#include <sstream>
 #include <unordered_set>
 
 #include "doctest/doctest.h"
@@ -2210,157 +2210,6 @@ void check_wrapping(const std::vector<WrapRow<T>>& rows, int reps = 1) {
 
 } // namespace
 
-// The cases below check the integer sums and products that do not go through
-// the operators of simd::Simd: scan, scatter and the scalar operators of the
-// reductions. Like the case above they pass without a sanitizer where the
-// hardware wraps around, and fail under UBSan (USE_UBSAN=ON with
-// UBSAN_OPTIONS=halt_on_error=1) if the arithmetic overflows a signed type.
-namespace {
-
-// a has this shape and these values (and its own dtype).
-template <typename T>
-bool equal_to(const array& a, const std::vector<T>& want, const Shape& shape) {
-  auto w = array(want.begin(), shape, a.dtype());
-  return a.shape() == shape && array_equal(a, w).item<bool>();
-}
-
-template <typename T>
-bool equal_to(const array& a, const std::vector<T>& want) {
-  return equal_to(a, want, {static_cast<int>(want.size())});
-}
-
-} // namespace
-
-TEST_CASE("test cumsum and cumprod of integers wrap around") {
-  const int32_t imax = std::numeric_limits<int32_t>::max();
-  const int32_t imin = std::numeric_limits<int32_t>::min();
-  const int64_t lmax = std::numeric_limits<int64_t>::max();
-  const int64_t lmin = std::numeric_limits<int64_t>::min();
-
-  // imax + 1 = imin, imin + imax = -1, imax * 3 = imax - 2 and
-  // (imax - 2) * imax = 3, the same with lmax.
-  auto x = array({imax, 1, imax, 2}, int32);
-  CHECK(equal_to<int32_t>(cumsum(x), {imax, imin, -1, 1}));
-  CHECK(equal_to<int32_t>(cumsum(x, true), {1, imin + 2, imin + 1, 2}));
-  CHECK(equal_to<int32_t>(cumsum(x, false, false), {0, imax, imin, -1}));
-  CHECK(equal_to<int32_t>(cumsum(x, true, false), {imin + 2, imin + 1, 2, 0}));
-  CHECK(
-      equal_to<int32_t>(
-          cumprod(array({imax, 3, imax, -1}, int32)), {imax, imax - 2, 3, -3}));
-
-  auto y = array({lmax, int64_t(1), lmax, int64_t(2)}, int64);
-  CHECK(equal_to<int64_t>(cumsum(y), {lmax, lmin, -1, 1}));
-  CHECK(
-      equal_to<int64_t>(
-          cumprod(array({lmax, int64_t(3), lmax, int64_t(-1)}, int64)),
-          {lmax, lmax - 2, 3, -3}));
-
-  // Along the first axis of a 4 x 2 array the scan is strided. Reversed,
-  // the products of column 0 are 2, 2 * imax = -2, -2 and -2 * imax = 2.
-  auto z = array({imax, 1, 1, 1, imax, 1, 2, 1}, {4, 2}, int32);
-  CHECK(
-      equal_to<int32_t>(cumsum(z, 0), {imax, 1, imin, 2, -1, 3, 1, 4}, {4, 2}));
-  CHECK(
-      equal_to<int32_t>(
-          cumprod(z, 0, true), {2, 1, -2, 1, -2, 1, 2, 1}, {4, 2}));
-
-  // uint16 is promoted to int, where 65535 * 65535 overflows.
-  CHECK(
-      equal_to<uint16_t>(
-          cumprod(array({65535, 65535, 3, 65535}, uint16)),
-          {65535, 1, 3, 65533}));
-}
-
-TEST_CASE("test scatter add and prod of integers wrap around") {
-  // Scope switch to the cpu: this tests the CPU scatter.
-  StreamContext sc(Device::cpu);
-  const int32_t imax = std::numeric_limits<int32_t>::max();
-  const int32_t imin = std::numeric_limits<int32_t>::min();
-  const int64_t lmax = std::numeric_limits<int64_t>::max();
-  const int64_t lmin = std::numeric_limits<int64_t>::min();
-  auto idx = array({0, 2, 0}, int32);
-
-  // a[0] = imax + 1 + imax = -1, a[2] = imin - 1 = imax.
-  auto a = array({imax, 5, imin}, int32);
-  auto u = array({1, -1, imax}, {3, 1}, int32);
-  CHECK(equal_to<int32_t>(scatter_add(a, idx, u, 0), {-1, 5, imax}));
-  // a[0] = imax * 3 * imax = 3, a[2] = 65536 * 65536 = 0.
-  a = array({imax, 5, 65536}, int32);
-  u = array({3, 65536, imax}, {3, 1}, int32);
-  CHECK(equal_to<int32_t>(scatter_prod(a, idx, u, 0), {3, 5, 0}));
-
-  auto b = array({lmax, int64_t(5), lmin}, int64);
-  auto v = array({int64_t(1), int64_t(-1), lmax}, {3, 1}, int64);
-  CHECK(equal_to<int64_t>(scatter_add(b, idx, v, 0), {-1, 5, lmax}));
-  b = array({lmax, int64_t(5), int64_t(1) << 32}, int64);
-  v = array({int64_t(3), int64_t(1) << 32, lmax}, {3, 1}, int64);
-  CHECK(equal_to<int64_t>(scatter_prod(b, idx, v, 0), {3, 5, 0}));
-
-  // uint16 is promoted to int: 65535 * 65535 * 3 = 3 (mod 2^16).
-  auto c = scatter_prod(
-      array({65535, 7}, uint16),
-      array({0, 0}, int32),
-      array({65535, 3}, {2, 1}, uint16),
-      0);
-  CHECK(equal_to<uint16_t>(c, {3, 7}));
-
-  // scatter_add_axis: column 0 gets imax + 1 and imin - 1, column 1 gets
-  // 2 + imax + imax.
-  auto d = scatter_add_axis(
-      array({imax, 1, imin, 2}, {2, 2}, int32),
-      array({0, 1, 1, 1}, {2, 2}, int32),
-      array({1, imax, -1, imax}, {2, 2}, int32),
-      0);
-  CHECK(equal_to<int32_t>(d, {imin, 1, imax, 0}, {2, 2}));
-  auto e = scatter_add_axis(
-      array({lmax, int64_t(0)}, int64),
-      array({0, 0}, int32),
-      array({int64_t(1), lmax}, int64),
-      0);
-  CHECK(equal_to<int64_t>(e, {-1, 0}));
-}
-
-TEST_CASE("test sum and prod of integers wrap around in every reduction") {
-  const int32_t imax = std::numeric_limits<int32_t>::max();
-  const int32_t imin = std::numeric_limits<int32_t>::min();
-  const int64_t lmax = std::numeric_limits<int64_t>::max();
-  const int64_t lmin = std::numeric_limits<int64_t>::min();
-
-  // Axes 0 and 2 of a 2 x 1 x 2 array are two contiguous segments, whose
-  // totals are combined by the scalar operator.
-  auto x = array({imax, 0, 1, 0}, {2, 1, 2}, int32);
-  CHECK(equal_to<int32_t>(sum(x, std::vector<int>{0, 2}), {imin}));
-  x = array({imax, 1, 3, 1}, {2, 1, 2}, int32);
-  CHECK(equal_to<int32_t>(prod(x, std::vector<int>{0, 2}), {imax - 2}));
-
-  // A broadcast input is reduced one element at a time by the scalar
-  // operator: 3 * imax = imax - 2 and imax * imax = 1.
-  CHECK(equal_to<int32_t>(sum(broadcast_to(array(imax), {3})), {imax - 2}, {}));
-  CHECK(equal_to<int32_t>(prod(broadcast_to(array(imax), {2})), {1}, {}));
-  CHECK(equal_to<int64_t>(sum(broadcast_to(array(lmax), {3})), {lmax - 2}, {}));
-  CHECK(equal_to<int64_t>(prod(broadcast_to(array(lmax), {2})), {1}, {}));
-  // uint16 is accumulated in int32: 65535 * 65535 overflows it.
-  auto p = prod(broadcast_to(array(65535, uint16), {2}));
-  CHECK_EQ(p.dtype(), uint32);
-  CHECK(equal_to<uint32_t>(p, {4294836225u}, {}));
-
-  // Longer than the widest SIMD loop (max_size in simd/accelerate_simd.h):
-  // where there is a vector loop, the last element is added by the scalar
-  // operator.
-  std::vector<int32_t> v(9, 0);
-  v[0] = imax;
-  v[8] = 1;
-  CHECK(equal_to<int32_t>(sum(array(v.begin(), {9}, int32)), {imin}, {}));
-  std::fill(v.begin(), v.end(), 1);
-  v[0] = imax;
-  v[8] = 3;
-  CHECK(equal_to<int32_t>(prod(array(v.begin(), {9}, int32)), {imax - 2}, {}));
-  std::vector<int64_t> w(5, 0);
-  w[0] = lmax;
-  w[4] = 1;
-  CHECK(equal_to<int64_t>(sum(array(w.begin(), {5}, int64)), {lmin}, {}));
-}
-
 TEST_CASE("test integer arithmetic wraps around") {
   // Integer add, subtract and multiply wrap around on overflow, as in numpy.
   // Signed overflow is undefined in C++, so the scalar kernels do the
@@ -2902,6 +2751,157 @@ TEST_CASE("test compiled integer unary ops wrap around") {
   };
   check(fresh(v32, int32));
   check(fresh(v64, int64));
+}
+
+// The cases below check the integer sums and products that do not go through
+// the operators of simd::Simd: scan, scatter and the scalar operators of the
+// reductions. Like the case above they pass without a sanitizer where the
+// hardware wraps around, and fail under UBSan (USE_UBSAN=ON with
+// UBSAN_OPTIONS=halt_on_error=1) if the arithmetic overflows a signed type.
+namespace {
+
+// a has this shape and these values (and its own dtype).
+template <typename T>
+bool equal_to(const array& a, const std::vector<T>& want, const Shape& shape) {
+  auto w = array(want.begin(), shape, a.dtype());
+  return a.shape() == shape && array_equal(a, w).item<bool>();
+}
+
+template <typename T>
+bool equal_to(const array& a, const std::vector<T>& want) {
+  return equal_to(a, want, {static_cast<int>(want.size())});
+}
+
+} // namespace
+
+TEST_CASE("test cumsum and cumprod of integers wrap around") {
+  const int32_t imax = std::numeric_limits<int32_t>::max();
+  const int32_t imin = std::numeric_limits<int32_t>::min();
+  const int64_t lmax = std::numeric_limits<int64_t>::max();
+  const int64_t lmin = std::numeric_limits<int64_t>::min();
+
+  // imax + 1 = imin, imin + imax = -1, imax * 3 = imax - 2 and
+  // (imax - 2) * imax = 3, the same with lmax.
+  auto x = array({imax, 1, imax, 2}, int32);
+  CHECK(equal_to<int32_t>(cumsum(x), {imax, imin, -1, 1}));
+  CHECK(equal_to<int32_t>(cumsum(x, true), {1, imin + 2, imin + 1, 2}));
+  CHECK(equal_to<int32_t>(cumsum(x, false, false), {0, imax, imin, -1}));
+  CHECK(equal_to<int32_t>(cumsum(x, true, false), {imin + 2, imin + 1, 2, 0}));
+  CHECK(
+      equal_to<int32_t>(
+          cumprod(array({imax, 3, imax, -1}, int32)), {imax, imax - 2, 3, -3}));
+
+  auto y = array({lmax, int64_t(1), lmax, int64_t(2)}, int64);
+  CHECK(equal_to<int64_t>(cumsum(y), {lmax, lmin, -1, 1}));
+  CHECK(
+      equal_to<int64_t>(
+          cumprod(array({lmax, int64_t(3), lmax, int64_t(-1)}, int64)),
+          {lmax, lmax - 2, 3, -3}));
+
+  // Along the first axis of a 4 x 2 array the scan is strided. Reversed,
+  // the products of column 0 are 2, 2 * imax = -2, -2 and -2 * imax = 2.
+  auto z = array({imax, 1, 1, 1, imax, 1, 2, 1}, {4, 2}, int32);
+  CHECK(
+      equal_to<int32_t>(cumsum(z, 0), {imax, 1, imin, 2, -1, 3, 1, 4}, {4, 2}));
+  CHECK(
+      equal_to<int32_t>(
+          cumprod(z, 0, true), {2, 1, -2, 1, -2, 1, 2, 1}, {4, 2}));
+
+  // uint16 is promoted to int, where 65535 * 65535 overflows.
+  CHECK(
+      equal_to<uint16_t>(
+          cumprod(array({65535, 65535, 3, 65535}, uint16)),
+          {65535, 1, 3, 65533}));
+}
+
+TEST_CASE("test scatter add and prod of integers wrap around") {
+  // Scope switch to the cpu: this tests the CPU scatter.
+  StreamContext sc(Device::cpu);
+  const int32_t imax = std::numeric_limits<int32_t>::max();
+  const int32_t imin = std::numeric_limits<int32_t>::min();
+  const int64_t lmax = std::numeric_limits<int64_t>::max();
+  const int64_t lmin = std::numeric_limits<int64_t>::min();
+  auto idx = array({0, 2, 0}, int32);
+
+  // a[0] = imax + 1 + imax = -1, a[2] = imin - 1 = imax.
+  auto a = array({imax, 5, imin}, int32);
+  auto u = array({1, -1, imax}, {3, 1}, int32);
+  CHECK(equal_to<int32_t>(scatter_add(a, idx, u, 0), {-1, 5, imax}));
+  // a[0] = imax * 3 * imax = 3, a[2] = 65536 * 65536 = 0.
+  a = array({imax, 5, 65536}, int32);
+  u = array({3, 65536, imax}, {3, 1}, int32);
+  CHECK(equal_to<int32_t>(scatter_prod(a, idx, u, 0), {3, 5, 0}));
+
+  auto b = array({lmax, int64_t(5), lmin}, int64);
+  auto v = array({int64_t(1), int64_t(-1), lmax}, {3, 1}, int64);
+  CHECK(equal_to<int64_t>(scatter_add(b, idx, v, 0), {-1, 5, lmax}));
+  b = array({lmax, int64_t(5), int64_t(1) << 32}, int64);
+  v = array({int64_t(3), int64_t(1) << 32, lmax}, {3, 1}, int64);
+  CHECK(equal_to<int64_t>(scatter_prod(b, idx, v, 0), {3, 5, 0}));
+
+  // uint16 is promoted to int: 65535 * 65535 * 3 = 3 (mod 2^16).
+  auto c = scatter_prod(
+      array({65535, 7}, uint16),
+      array({0, 0}, int32),
+      array({65535, 3}, {2, 1}, uint16),
+      0);
+  CHECK(equal_to<uint16_t>(c, {3, 7}));
+
+  // scatter_add_axis: column 0 gets imax + 1 and imin - 1, column 1 gets
+  // 2 + imax + imax.
+  auto d = scatter_add_axis(
+      array({imax, 1, imin, 2}, {2, 2}, int32),
+      array({0, 1, 1, 1}, {2, 2}, int32),
+      array({1, imax, -1, imax}, {2, 2}, int32),
+      0);
+  CHECK(equal_to<int32_t>(d, {imin, 1, imax, 0}, {2, 2}));
+  auto e = scatter_add_axis(
+      array({lmax, int64_t(0)}, int64),
+      array({0, 0}, int32),
+      array({int64_t(1), lmax}, int64),
+      0);
+  CHECK(equal_to<int64_t>(e, {-1, 0}));
+}
+
+TEST_CASE("test sum and prod of integers wrap around in every reduction") {
+  const int32_t imax = std::numeric_limits<int32_t>::max();
+  const int32_t imin = std::numeric_limits<int32_t>::min();
+  const int64_t lmax = std::numeric_limits<int64_t>::max();
+  const int64_t lmin = std::numeric_limits<int64_t>::min();
+
+  // Axes 0 and 2 of a 2 x 1 x 2 array are two contiguous segments, whose
+  // totals are combined by the scalar operator.
+  auto x = array({imax, 0, 1, 0}, {2, 1, 2}, int32);
+  CHECK(equal_to<int32_t>(sum(x, std::vector<int>{0, 2}), {imin}));
+  x = array({imax, 1, 3, 1}, {2, 1, 2}, int32);
+  CHECK(equal_to<int32_t>(prod(x, std::vector<int>{0, 2}), {imax - 2}));
+
+  // A broadcast input is reduced one element at a time by the scalar
+  // operator: 3 * imax = imax - 2 and imax * imax = 1.
+  CHECK(equal_to<int32_t>(sum(broadcast_to(array(imax), {3})), {imax - 2}, {}));
+  CHECK(equal_to<int32_t>(prod(broadcast_to(array(imax), {2})), {1}, {}));
+  CHECK(equal_to<int64_t>(sum(broadcast_to(array(lmax), {3})), {lmax - 2}, {}));
+  CHECK(equal_to<int64_t>(prod(broadcast_to(array(lmax), {2})), {1}, {}));
+  // uint16 is accumulated in int32: 65535 * 65535 overflows it.
+  auto p = prod(broadcast_to(array(65535, uint16), {2}));
+  CHECK_EQ(p.dtype(), uint32);
+  CHECK(equal_to<uint32_t>(p, {4294836225u}, {}));
+
+  // Longer than the widest SIMD loop (max_size in simd/accelerate_simd.h):
+  // where there is a vector loop, the last element is added by the scalar
+  // operator.
+  std::vector<int32_t> v(9, 0);
+  v[0] = imax;
+  v[8] = 1;
+  CHECK(equal_to<int32_t>(sum(array(v.begin(), {9}, int32)), {imin}, {}));
+  std::fill(v.begin(), v.end(), 1);
+  v[0] = imax;
+  v[8] = 3;
+  CHECK(equal_to<int32_t>(prod(array(v.begin(), {9}, int32)), {imax - 2}, {}));
+  std::vector<int64_t> w(5, 0);
+  w[0] = lmax;
+  w[4] = 1;
+  CHECK(equal_to<int64_t>(sum(array(w.begin(), {5}, int64)), {lmin}, {}));
 }
 
 TEST_CASE("test broadcast") {
@@ -7165,275 +7165,6 @@ TEST_CASE("test fp8 conversion") {
   CHECK(array_equal(out, expected, true).item<bool>());
 }
 
-namespace {
-
-// The i-th of a fixed sequence of floats in [0, 1), each with 24 random bits.
-float unit_value(uint32_t i) {
-  uint32_t h = i * 0x9E3779B9u;
-  h ^= h >> 16;
-  h *= 0x7feb352du;
-  h ^= h >> 15;
-  h *= 0x846ca68bu;
-  h ^= h >> 16;
-  return static_cast<float>(h >> 8) * (1.0f / 16777216.0f);
-}
-
-// The largest relative error of y against a float64 truth, in float64.
-double max_relative_error(const array& y, const std::vector<double>& truth) {
-  auto s = Device::cpu;
-  auto t = array(truth.begin(), y.shape(), float64);
-  auto d = divide(subtract(astype(y, float64, s), t, s), t, s);
-  return max(abs(d, s), s).item<double>();
-}
-
-// The lanes of the CPU's float32 sums (simd::max_size<float>): 8 with
-// Accelerate on arm64, else 1.
-#if defined(MLX_USE_HIGHWAY_KERNELS)
-const int sum_lanes = highway_float_lanes();
-#elif defined(MLX_USE_ACCELERATE) && !defined(__x86_64__)
-constexpr int sum_lanes = 8;
-#else
-constexpr int sum_lanes = 1;
-#endif
-
-// The CPU's float32 sum of up to 4096 elements: one sum per lane, the lanes
-// halved as Apple's simd_reduce_add does, then the tail.
-float lane_order_sum(const std::vector<float>& x) {
-  const int N = sum_lanes;
-  std::vector<float> lanes(N, 0.0f);
-  size_t i = 0;
-  for (; i + N <= x.size(); i += N) {
-    for (int j = 0; j < N; j++) {
-      lanes[j] = lanes[j] + x[i + j];
-    }
-  }
-#if defined(MLX_USE_HIGHWAY_KERNELS)
-  float total = highway_reduce_sum(lanes.data());
-#else
-  for (int n = N / 2; n >= 1; n /= 2) {
-    for (int j = 0; j < n; j++) {
-      lanes[j] = lanes[j] + lanes[j + n];
-    }
-  }
-  float total = lanes[0];
-#endif
-  for (; i < x.size(); i++) {
-    total = total + x[i];
-  }
-  return total;
-}
-
-} // namespace
-
-TEST_CASE("test float sums over long rows on the cpu") {
-  auto s = Device::cpu;
-  constexpr int n = 3 << 23;
-  constexpr double bound = 1e-5;
-  std::vector<float> v(n);
-  for (int i = 0; i < n; i++) {
-    float u = unit_value(i);
-    v[i] = u * u;
-  }
-  auto x = array(v.begin(), {n}, float32);
-
-  // A contiguous row.
-  double truth = 0;
-  for (auto vi : v) {
-    truth += vi;
-  }
-  double y = sum(x, s).item<float>();
-  CHECK_LE(std::abs(y - truth) / truth, bound);
-
-  // Strided rows: the columns of [n / 2, 2].
-  std::vector<double> col_truth(2, 0.0);
-  for (int i = 0; i < n; i++) {
-    col_truth[i % 2] += v[i];
-  }
-  auto cols = sum(reshape(x, {n / 2, 2}, s), 0, false, s);
-  CHECK_LE(max_relative_error(cols, col_truth), bound);
-
-  // The columns of [n / 8, 8]: one column per SIMD lane on macOS.
-  std::vector<double> col8_truth(8, 0.0);
-  for (int i = 0; i < n; i++) {
-    col8_truth[i % 8] += v[i];
-  }
-  auto cols8 = sum(reshape(x, {n / 8, 8}, s), 0, false, s);
-  CHECK_LE(max_relative_error(cols8, col8_truth), bound);
-
-  // A row of one broadcast element, summed one element at a time.
-  double z = sum(broadcast_to(array(0.375f), {n}, s), s).item<float>();
-  CHECK_LE(std::abs(z - 0.375 * n) / (0.375 * n), bound);
-}
-
-TEST_CASE("test softmax over a long row on the cpu") {
-  auto s = Device::cpu;
-  constexpr int n = 3 << 23;
-  std::vector<float> v(n);
-  double vmax = -INFINITY;
-  for (int i = 0; i < n; i++) {
-    v[i] = -8.0f * unit_value(i);
-    vmax = std::max(vmax, double(v[i]));
-  }
-  std::vector<double> truth(n);
-  double total = 0;
-  for (int i = 0; i < n; i++) {
-    truth[i] = std::exp(v[i] - vmax);
-    total += truth[i];
-  }
-  for (auto& t : truth) {
-    t /= total;
-  }
-  auto y = softmax(array(v.begin(), {1, n}, float32), -1, false, s);
-  CHECK_LE(max_relative_error(y, truth), 1e-5);
-}
-
-TEST_CASE("test logsumexp over a long row on the cpu") {
-  // The error of the log of the sum is the relative error of the sum.
-  auto s = Device::cpu;
-  constexpr int n = 3 << 23;
-  std::vector<float> v(n);
-  double vmax = -INFINITY;
-  for (int i = 0; i < n; i++) {
-    v[i] = -8.0f * unit_value(i);
-    vmax = std::max(vmax, double(v[i]));
-  }
-  double total = 0;
-  for (auto vi : v) {
-    total += std::exp(vi - vmax);
-  }
-  double truth = std::log(total) + vmax;
-  double y = logsumexp(array(v.begin(), {n}, float32), s).item<float>();
-  CHECK_LE(std::abs(y - truth), 1e-5);
-}
-
-TEST_CASE("test layer_norm fallback over a long row on the cpu") {
-  // The values stay about 0.25 or more from the mean, so no output is near 0.
-  auto s = Device::cpu;
-  constexpr int n = 3 << 23;
-  std::vector<float> v(n);
-  for (int i = 0; i < n; i++) {
-    float u = unit_value(i);
-    v[i] = u < 0.5f ? u - 0.25f : u + 0.25f;
-  }
-  double mean = 0;
-  for (auto vi : v) {
-    mean += vi;
-  }
-  mean /= n;
-  double var = 0;
-  for (auto vi : v) {
-    var += (vi - mean) * (vi - mean);
-  }
-  var /= n;
-  std::vector<double> truth(n);
-  for (int i = 0; i < n; i++) {
-    truth[i] = (v[i] - mean) / std::sqrt(var + 1e-5);
-  }
-  auto x = array(v.begin(), {1, n}, float32);
-  auto y = fast::layer_norm(x, std::nullopt, std::nullopt, 1e-5f, s);
-  CHECK_LE(max_relative_error(y, truth), 1e-5);
-}
-
-TEST_CASE("test rms_norm over a long row on the cpu") {
-  auto s = Device::cpu;
-  constexpr int n = 3 << 23;
-  std::vector<float> v(n);
-  double mean_sq = 0;
-  for (int i = 0; i < n; i++) {
-    v[i] = unit_value(i) + 0.25f;
-    mean_sq += double(v[i]) * v[i];
-  }
-  mean_sq /= n;
-  std::vector<double> truth(n);
-  for (int i = 0; i < n; i++) {
-    truth[i] = v[i] / std::sqrt(mean_sq + 1e-5);
-  }
-  auto x = array(v.begin(), {1, n}, float32);
-  auto y = fast::rms_norm(x, std::nullopt, 1e-5f, s);
-  CHECK_LE(max_relative_error(y, truth), 1e-5);
-}
-
-TEST_CASE("test float sums of 4096 elements keep their order on the cpu") {
-  // Each expected value takes the order of the sum before the blocks.
-  auto s = Device::cpu;
-  constexpr int n = 4096;
-  std::vector<float> v(2 * n);
-  for (int i = 0; i < 2 * n; i++) {
-    v[i] = unit_value(i);
-  }
-
-  // A contiguous row.
-  std::vector<float> row(v.begin(), v.begin() + n);
-  auto y = sum(array(row.begin(), {n}, float32), s).item<float>();
-  CHECK_EQ(y, lane_order_sum(row));
-
-  // Strided rows: each column of [n, 2] is summed in turn.
-  auto cols = sum(array(v.begin(), {n, 2}, float32), 0, false, s);
-  for (int j = 0; j < 2; j++) {
-    float expected = 0.0f;
-    for (int i = 0; i < n; i++) {
-      expected = expected + v[2 * i + j];
-    }
-    CHECK_EQ(slice(cols, {j}, {j + 1}, s).item<float>(), expected);
-  }
-
-  // A broadcast element, summed one element at a time.
-  float expected = 0.0f;
-  for (int i = 0; i < n; i++) {
-    expected = expected + 0.1f;
-  }
-  CHECK_EQ(sum(broadcast_to(array(0.1f), {n}, s), s).item<float>(), expected);
-
-  // softmax: the exponentials from exp, which uses the same simd::exp, summed
-  // in the same order, then each times the reciprocal of the sum.
-  std::vector<float> w(n);
-  for (int i = 0; i < n; i++) {
-    w[i] = -8.0f * v[i];
-  }
-  auto x = array(w.begin(), {n}, float32);
-  auto e = exp(subtract(x, max(x, s), s), s);
-  CHECK_EQ(max(e, s).item<float>(), 1.0f);
-  std::vector<float> ev(e.data<float>(), e.data<float>() + n);
-  float r = 1 / lane_order_sum(ev);
-  for (auto& ei : ev) {
-    ei *= r;
-  }
-  auto sm = softmax(x, -1, false, s);
-  CHECK(array_equal(sm, array(ev.begin(), {n}, float32), s).item<bool>());
-
-  // logsumexp: the log of the same sum. One element is 0 and the rest are
-  // near exp(-20), so the sum is near 1 and its log keeps each bit of it.
-  w[0] = 0.0f;
-  for (int i = 1; i < n; i++) {
-    w[i] = -16.0f - 8.0f * v[i];
-  }
-  auto x2 = array(w.begin(), {n}, float32);
-  auto e2 = exp(x2, s);
-  CHECK_EQ(max(e2, s).item<float>(), 1.0f);
-  std::vector<float> e2v(e2.data<float>(), e2.data<float>() + n);
-  CHECK_EQ(logsumexp(x2, s).item<float>(), std::log(lane_order_sum(e2v)));
-}
-
-TEST_CASE("test float sums with a short last block on the cpu") {
-  // 2 * 4096 + 5 elements. Each result is exact in any order.
-  auto s = Device::cpu;
-  constexpr int n = 8197;
-  std::vector<float> ones(8 * n, 1.0f);
-  auto x = array(ones.begin(), {n}, float32);
-  CHECK_EQ(sum(x, s).item<float>(), float(n));
-  CHECK_EQ(sum(broadcast_to(array(1.0f), {n}, s), s).item<float>(), float(n));
-  auto cols = sum(array(ones.begin(), {n, 2}, float32), 0, false, s);
-  CHECK(array_equal(cols, full({2}, float(n)), s).item<bool>());
-  auto cols8 = sum(array(ones.begin(), {n, 8}, float32), 0, false, s);
-  CHECK(array_equal(cols8, full({8}, float(n)), s).item<bool>());
-
-  std::vector<float> zeros_v(n, 0.0f);
-  auto z = array(zeros_v.begin(), {n}, float32);
-  auto sm = softmax(z, -1, false, s);
-  CHECK(array_equal(sm, full({n}, 1.0f / n), s).item<bool>());
-  CHECK_EQ(logsumexp(z, s).item<float>(), std::log(float(n)));
-}
-
 TEST_CASE("test max min with nan") {
   // Test maximum and minimum with NaN values
   auto x = array({0.0f, 1.0f, NAN, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f});
@@ -7453,184 +7184,6 @@ TEST_CASE("test max min with nan") {
   auto expected = array({NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN});
   CHECK(array_equal(max_result, expected, true).item<bool>());
   CHECK(array_equal(min_result, expected, true).item<bool>());
-}
-
-TEST_CASE("test ops and their gradients keep the caller's stream") {
-  // Each node an op adds must run on the stream the op was given, including
-  // helper ops and the nodes a primitive's vjp or jvp builds.
-  auto check_stream = [](const array& out, const Stream& s) {
-    std::vector<array> stack{out};
-    std::unordered_set<std::uintptr_t> seen;
-    while (!stack.empty()) {
-      auto a = stack.back();
-      stack.pop_back();
-      if (!seen.insert(a.id()).second || !a.has_primitive()) {
-        continue;
-      }
-      CHECK_EQ(a.primitive().stream(), s);
-      for (auto& in : a.inputs()) {
-        stack.push_back(in);
-      }
-    }
-  };
-  auto check_all = [&](const std::vector<array>& outs, const Stream& s) {
-    for (auto& out : outs) {
-      check_stream(out, s);
-    }
-  };
-
-  auto s = new_stream(default_device());
-  auto a = ones({4, 5}, float32, s);
-
-  SUBCASE("vjps") {
-    auto y = full({4, 5}, 2.0f, float32, s);
-    auto ct = ones({4, 5}, float32, s);
-    auto vjp_of = [&](auto f, const std::vector<array>& primals) {
-      return vjp(f, primals, {ct}).second;
-    };
-    check_all(
-        vjp_of(
-            [&](const std::vector<array>& in) {
-              return std::vector<array>{arctan2(in[0], in[1], s)};
-            },
-            {a, y}),
-        s);
-    check_all(
-        vjp_of(
-            [&](const std::vector<array>& in) {
-              return std::vector<array>{logcumsumexp(in[0], 1, false, true, s)};
-            },
-            {a}),
-        s);
-    check_all(
-        vjp_of(
-            [&](const std::vector<array>& in) {
-              return std::vector<array>{
-                  softmax(in[0], std::vector<int>{-1}, false, s)};
-            },
-            {a}),
-        s);
-  }
-
-  SUBCASE("jvps") {
-    auto y = full({4, 5}, 2.0f, float32, s);
-    auto t = ones({4, 5}, float32, s);
-    auto cond = astype(ones({4, 5}, float32, s), bool_, s);
-    auto jvp_of = [&](auto f, const std::vector<array>& primals) {
-      std::vector<array> tangents(primals.size(), t);
-      return jvp(f, primals, tangents).second;
-    };
-    check_all(
-        jvp_of(
-            [&](const std::vector<array>& in) {
-              return std::vector<array>{where(cond, in[0], in[1], s)};
-            },
-            {a, y}),
-        s);
-    check_all(
-        jvp_of(
-            [&](const std::vector<array>& in) {
-              return std::vector<array>{
-                  softmax(in[0], std::vector<int>{-1}, false, s)};
-            },
-            {a}),
-        s);
-  }
-
-  SUBCASE("jvp of a fast op with a constant input") {
-    auto w = ones({5}, float32, s);
-    auto t = ones({4, 5}, float32, s);
-    check_all(
-        jvp(
-            [&](const std::vector<array>& in) {
-              return std::vector<array>{fast::rms_norm(in[0], w, 1e-5f, s)};
-            },
-            {a},
-            {t})
-            .second,
-        s);
-  }
-
-  SUBCASE("custom_function keeps the stream of its function") {
-    auto y = full({4, 5}, 2.0f, float32, s);
-    auto ct = ones({4, 5}, float32, s);
-    auto t = ones({4, 5}, float32, s);
-    std::function<std::vector<array>(const std::vector<array>&)> fun =
-        [&](const std::vector<array>& in) {
-          return std::vector<array>{multiply(in[0], in[1], s)};
-        };
-    std::function<std::vector<array>(
-        const std::vector<array>&,
-        const std::vector<array>&,
-        const std::vector<array>&)>
-        fun_vjp = [&](const std::vector<array>& primals,
-                      const std::vector<array>& cotangents,
-                      const std::vector<array>&) {
-          return std::vector<array>{
-              multiply(cotangents[0], primals[1], s),
-              multiply(cotangents[0], primals[0], s)};
-        };
-    auto f = custom_function(fun, fun_vjp);
-    check_all(f({a, y}), s);
-    check_all(
-        vjp([&](const std::vector<array>& in) { return f(in); }, {a, y}, {ct})
-            .second,
-        s);
-    check_all(
-        jvp([&](const std::vector<array>& in) { return f({in[0], y}); },
-            {a},
-            {t})
-            .second,
-        s);
-  }
-
-  SUBCASE("vmap output fix-ups follow the traced op") {
-    auto x = ones({2, 3}, float32, s);
-    eval(x);
-    auto dflt = default_stream(default_device());
-    // Identity with a moved output axis has no traced op: the active default.
-    auto id =
-        vmap([](const std::vector<array>& in) { return in; }, {0}, {1})({x});
-    CHECK_EQ(id[0].primitive().stream(), dflt);
-    // An op on s keeps the moved axis on s even with an evaluated input.
-    check_all(
-        vmap(
-            [&](const std::vector<array>& in) {
-              return std::vector<array>{abs(in[0], s)};
-            },
-            {0},
-            {1})({x}),
-        s);
-    // An output with no input dependency follows its own stream.
-    check_all(
-        vmap([&](const std::vector<array>& in) {
-          return std::vector<array>{ones({3}, float32, s)};
-        })({x}),
-        s);
-    // A constant with no stream at all lands on the active default.
-    auto other = new_stream(default_device());
-    set_default_stream(other);
-    auto c = vmap([](const std::vector<array>& in) {
-      return std::vector<array>{array({1.0f, 2.0f, 3.0f})};
-    })({x});
-    set_default_stream(dflt);
-    check_all(c, other);
-  }
-
-  SUBCASE("vmap passthrough outputs") {
-    auto p = full({3}, 2.0f, float32, s);
-    auto x = ones({2, 3}, float32, s);
-    auto f = [&](const std::vector<array>& in) {
-      return std::vector<array>{in[0], abs(in[1], s)};
-    };
-    // A lazy passthrough keeps its own stream.
-    check_all(vmap(f, {-1, 0}, {0, 0})({p, x}), s);
-    // An evaluated passthrough has no stream: the active default.
-    eval(p);
-    auto outs = vmap(f, {-1, 0}, {0, 0})({p, x});
-    check_stream(outs[0], default_stream(default_device()));
-    check_stream(outs[1], s);
-  }
 }
 
 TEST_CASE("roll and tile shape overflow") {
@@ -8114,4 +7667,451 @@ TEST_CASE("test sdpa with keys and values of different lengths") {
       fast::scaled_dot_product_attention(
           q, k, v, 0.0625f, "", std::nullopt, std::nullopt, false, cpu),
       std::invalid_argument);
+}
+
+namespace {
+
+// The i-th of a fixed sequence of floats in [0, 1), each with 24 random bits.
+float unit_value(uint32_t i) {
+  uint32_t h = i * 0x9E3779B9u;
+  h ^= h >> 16;
+  h *= 0x7feb352du;
+  h ^= h >> 15;
+  h *= 0x846ca68bu;
+  h ^= h >> 16;
+  return static_cast<float>(h >> 8) * (1.0f / 16777216.0f);
+}
+
+// The largest relative error of y against a float64 truth, in float64.
+double max_relative_error(const array& y, const std::vector<double>& truth) {
+  auto s = Device::cpu;
+  auto t = array(truth.begin(), y.shape(), float64);
+  auto d = divide(subtract(astype(y, float64, s), t, s), t, s);
+  return max(abs(d, s), s).item<double>();
+}
+
+// The lanes of the CPU's float32 sums (simd::max_size<float>): 8 with
+// Accelerate on arm64, else 1.
+#if defined(MLX_USE_HIGHWAY_KERNELS)
+const int sum_lanes = highway_float_lanes();
+#elif defined(MLX_USE_ACCELERATE) && !defined(__x86_64__)
+constexpr int sum_lanes = 8;
+#else
+constexpr int sum_lanes = 1;
+#endif
+
+// The CPU's float32 sum of up to 4096 elements: one sum per lane, the lanes
+// halved as Apple's simd_reduce_add does, then the tail.
+float lane_order_sum(const std::vector<float>& x) {
+  const int N = sum_lanes;
+  std::vector<float> lanes(N, 0.0f);
+  size_t i = 0;
+  for (; i + N <= x.size(); i += N) {
+    for (int j = 0; j < N; j++) {
+      lanes[j] = lanes[j] + x[i + j];
+    }
+  }
+#if defined(MLX_USE_HIGHWAY_KERNELS)
+  float total = highway_reduce_sum(lanes.data());
+#else
+  for (int n = N / 2; n >= 1; n /= 2) {
+    for (int j = 0; j < n; j++) {
+      lanes[j] = lanes[j] + lanes[j + n];
+    }
+  }
+  float total = lanes[0];
+#endif
+  for (; i < x.size(); i++) {
+    total = total + x[i];
+  }
+  return total;
+}
+
+} // namespace
+
+TEST_CASE("test float sums over long rows on the cpu") {
+  auto s = Device::cpu;
+  constexpr int n = 3 << 23;
+  constexpr double bound = 1e-5;
+  std::vector<float> v(n);
+  for (int i = 0; i < n; i++) {
+    float u = unit_value(i);
+    v[i] = u * u;
+  }
+  auto x = array(v.begin(), {n}, float32);
+
+  // A contiguous row.
+  double truth = 0;
+  for (auto vi : v) {
+    truth += vi;
+  }
+  double y = sum(x, s).item<float>();
+  CHECK_LE(std::abs(y - truth) / truth, bound);
+
+  // Strided rows: the columns of [n / 2, 2].
+  std::vector<double> col_truth(2, 0.0);
+  for (int i = 0; i < n; i++) {
+    col_truth[i % 2] += v[i];
+  }
+  auto cols = sum(reshape(x, {n / 2, 2}, s), 0, false, s);
+  CHECK_LE(max_relative_error(cols, col_truth), bound);
+
+  // The columns of [n / 8, 8]: one column per SIMD lane on macOS.
+  std::vector<double> col8_truth(8, 0.0);
+  for (int i = 0; i < n; i++) {
+    col8_truth[i % 8] += v[i];
+  }
+  auto cols8 = sum(reshape(x, {n / 8, 8}, s), 0, false, s);
+  CHECK_LE(max_relative_error(cols8, col8_truth), bound);
+
+  // A row of one broadcast element, summed one element at a time.
+  double z = sum(broadcast_to(array(0.375f), {n}, s), s).item<float>();
+  CHECK_LE(std::abs(z - 0.375 * n) / (0.375 * n), bound);
+}
+
+TEST_CASE("test softmax over a long row on the cpu") {
+  auto s = Device::cpu;
+  constexpr int n = 3 << 23;
+  std::vector<float> v(n);
+  double vmax = -INFINITY;
+  for (int i = 0; i < n; i++) {
+    v[i] = -8.0f * unit_value(i);
+    vmax = std::max(vmax, double(v[i]));
+  }
+  std::vector<double> truth(n);
+  double total = 0;
+  for (int i = 0; i < n; i++) {
+    truth[i] = std::exp(v[i] - vmax);
+    total += truth[i];
+  }
+  for (auto& t : truth) {
+    t /= total;
+  }
+  auto y = softmax(array(v.begin(), {1, n}, float32), -1, false, s);
+  CHECK_LE(max_relative_error(y, truth), 1e-5);
+}
+
+TEST_CASE("test logsumexp over a long row on the cpu") {
+  // The error of the log of the sum is the relative error of the sum.
+  auto s = Device::cpu;
+  constexpr int n = 3 << 23;
+  std::vector<float> v(n);
+  double vmax = -INFINITY;
+  for (int i = 0; i < n; i++) {
+    v[i] = -8.0f * unit_value(i);
+    vmax = std::max(vmax, double(v[i]));
+  }
+  double total = 0;
+  for (auto vi : v) {
+    total += std::exp(vi - vmax);
+  }
+  double truth = std::log(total) + vmax;
+  double y = logsumexp(array(v.begin(), {n}, float32), s).item<float>();
+  CHECK_LE(std::abs(y - truth), 1e-5);
+}
+
+TEST_CASE("test layer_norm fallback over a long row on the cpu") {
+  // The values stay about 0.25 or more from the mean, so no output is near 0.
+  auto s = Device::cpu;
+  constexpr int n = 3 << 23;
+  std::vector<float> v(n);
+  for (int i = 0; i < n; i++) {
+    float u = unit_value(i);
+    v[i] = u < 0.5f ? u - 0.25f : u + 0.25f;
+  }
+  double mean = 0;
+  for (auto vi : v) {
+    mean += vi;
+  }
+  mean /= n;
+  double var = 0;
+  for (auto vi : v) {
+    var += (vi - mean) * (vi - mean);
+  }
+  var /= n;
+  std::vector<double> truth(n);
+  for (int i = 0; i < n; i++) {
+    truth[i] = (v[i] - mean) / std::sqrt(var + 1e-5);
+  }
+  auto x = array(v.begin(), {1, n}, float32);
+  auto y = fast::layer_norm(x, std::nullopt, std::nullopt, 1e-5f, s);
+  CHECK_LE(max_relative_error(y, truth), 1e-5);
+}
+
+TEST_CASE("test rms_norm over a long row on the cpu") {
+  auto s = Device::cpu;
+  constexpr int n = 3 << 23;
+  std::vector<float> v(n);
+  double mean_sq = 0;
+  for (int i = 0; i < n; i++) {
+    v[i] = unit_value(i) + 0.25f;
+    mean_sq += double(v[i]) * v[i];
+  }
+  mean_sq /= n;
+  std::vector<double> truth(n);
+  for (int i = 0; i < n; i++) {
+    truth[i] = v[i] / std::sqrt(mean_sq + 1e-5);
+  }
+  auto x = array(v.begin(), {1, n}, float32);
+  auto y = fast::rms_norm(x, std::nullopt, 1e-5f, s);
+  CHECK_LE(max_relative_error(y, truth), 1e-5);
+}
+
+TEST_CASE("test float sums of 4096 elements keep their order on the cpu") {
+  // Each expected value takes the order of the sum before the blocks.
+  auto s = Device::cpu;
+  constexpr int n = 4096;
+  std::vector<float> v(2 * n);
+  for (int i = 0; i < 2 * n; i++) {
+    v[i] = unit_value(i);
+  }
+
+  // A contiguous row.
+  std::vector<float> row(v.begin(), v.begin() + n);
+  auto y = sum(array(row.begin(), {n}, float32), s).item<float>();
+  CHECK_EQ(y, lane_order_sum(row));
+
+  // Strided rows: each column of [n, 2] is summed in turn.
+  auto cols = sum(array(v.begin(), {n, 2}, float32), 0, false, s);
+  for (int j = 0; j < 2; j++) {
+    float expected = 0.0f;
+    for (int i = 0; i < n; i++) {
+      expected = expected + v[2 * i + j];
+    }
+    CHECK_EQ(slice(cols, {j}, {j + 1}, s).item<float>(), expected);
+  }
+
+  // A broadcast element, summed one element at a time.
+  float expected = 0.0f;
+  for (int i = 0; i < n; i++) {
+    expected = expected + 0.1f;
+  }
+  CHECK_EQ(sum(broadcast_to(array(0.1f), {n}, s), s).item<float>(), expected);
+
+  // softmax: the exponentials from exp, which uses the same simd::exp, summed
+  // in the same order, then each times the reciprocal of the sum.
+  std::vector<float> w(n);
+  for (int i = 0; i < n; i++) {
+    w[i] = -8.0f * v[i];
+  }
+  auto x = array(w.begin(), {n}, float32);
+  auto e = exp(subtract(x, max(x, s), s), s);
+  CHECK_EQ(max(e, s).item<float>(), 1.0f);
+  std::vector<float> ev(e.data<float>(), e.data<float>() + n);
+  float r = 1 / lane_order_sum(ev);
+  for (auto& ei : ev) {
+    ei *= r;
+  }
+  auto sm = softmax(x, -1, false, s);
+  CHECK(array_equal(sm, array(ev.begin(), {n}, float32), s).item<bool>());
+
+  // logsumexp: the log of the same sum. One element is 0 and the rest are
+  // near exp(-20), so the sum is near 1 and its log keeps each bit of it.
+  w[0] = 0.0f;
+  for (int i = 1; i < n; i++) {
+    w[i] = -16.0f - 8.0f * v[i];
+  }
+  auto x2 = array(w.begin(), {n}, float32);
+  auto e2 = exp(x2, s);
+  CHECK_EQ(max(e2, s).item<float>(), 1.0f);
+  std::vector<float> e2v(e2.data<float>(), e2.data<float>() + n);
+  CHECK_EQ(logsumexp(x2, s).item<float>(), std::log(lane_order_sum(e2v)));
+}
+
+TEST_CASE("test float sums with a short last block on the cpu") {
+  // 2 * 4096 + 5 elements. Each result is exact in any order.
+  auto s = Device::cpu;
+  constexpr int n = 8197;
+  std::vector<float> ones(8 * n, 1.0f);
+  auto x = array(ones.begin(), {n}, float32);
+  CHECK_EQ(sum(x, s).item<float>(), float(n));
+  CHECK_EQ(sum(broadcast_to(array(1.0f), {n}, s), s).item<float>(), float(n));
+  auto cols = sum(array(ones.begin(), {n, 2}, float32), 0, false, s);
+  CHECK(array_equal(cols, full({2}, float(n)), s).item<bool>());
+  auto cols8 = sum(array(ones.begin(), {n, 8}, float32), 0, false, s);
+  CHECK(array_equal(cols8, full({8}, float(n)), s).item<bool>());
+
+  std::vector<float> zeros_v(n, 0.0f);
+  auto z = array(zeros_v.begin(), {n}, float32);
+  auto sm = softmax(z, -1, false, s);
+  CHECK(array_equal(sm, full({n}, 1.0f / n), s).item<bool>());
+  CHECK_EQ(logsumexp(z, s).item<float>(), std::log(float(n)));
+}
+
+TEST_CASE("test ops and their gradients keep the caller's stream") {
+  // Each node an op adds must run on the stream the op was given, including
+  // helper ops and the nodes a primitive's vjp or jvp builds.
+  auto check_stream = [](const array& out, const Stream& s) {
+    std::vector<array> stack{out};
+    std::unordered_set<std::uintptr_t> seen;
+    while (!stack.empty()) {
+      auto a = stack.back();
+      stack.pop_back();
+      if (!seen.insert(a.id()).second || !a.has_primitive()) {
+        continue;
+      }
+      CHECK_EQ(a.primitive().stream(), s);
+      for (auto& in : a.inputs()) {
+        stack.push_back(in);
+      }
+    }
+  };
+  auto check_all = [&](const std::vector<array>& outs, const Stream& s) {
+    for (auto& out : outs) {
+      check_stream(out, s);
+    }
+  };
+
+  auto s = new_stream(default_device());
+  auto a = ones({4, 5}, float32, s);
+
+  SUBCASE("vjps") {
+    auto y = full({4, 5}, 2.0f, float32, s);
+    auto ct = ones({4, 5}, float32, s);
+    auto vjp_of = [&](auto f, const std::vector<array>& primals) {
+      return vjp(f, primals, {ct}).second;
+    };
+    check_all(
+        vjp_of(
+            [&](const std::vector<array>& in) {
+              return std::vector<array>{arctan2(in[0], in[1], s)};
+            },
+            {a, y}),
+        s);
+    check_all(
+        vjp_of(
+            [&](const std::vector<array>& in) {
+              return std::vector<array>{logcumsumexp(in[0], 1, false, true, s)};
+            },
+            {a}),
+        s);
+    check_all(
+        vjp_of(
+            [&](const std::vector<array>& in) {
+              return std::vector<array>{
+                  softmax(in[0], std::vector<int>{-1}, false, s)};
+            },
+            {a}),
+        s);
+  }
+
+  SUBCASE("jvps") {
+    auto y = full({4, 5}, 2.0f, float32, s);
+    auto t = ones({4, 5}, float32, s);
+    auto cond = astype(ones({4, 5}, float32, s), bool_, s);
+    auto jvp_of = [&](auto f, const std::vector<array>& primals) {
+      std::vector<array> tangents(primals.size(), t);
+      return jvp(f, primals, tangents).second;
+    };
+    check_all(
+        jvp_of(
+            [&](const std::vector<array>& in) {
+              return std::vector<array>{where(cond, in[0], in[1], s)};
+            },
+            {a, y}),
+        s);
+    check_all(
+        jvp_of(
+            [&](const std::vector<array>& in) {
+              return std::vector<array>{
+                  softmax(in[0], std::vector<int>{-1}, false, s)};
+            },
+            {a}),
+        s);
+  }
+
+  SUBCASE("jvp of a fast op with a constant input") {
+    auto w = ones({5}, float32, s);
+    auto t = ones({4, 5}, float32, s);
+    check_all(
+        jvp(
+            [&](const std::vector<array>& in) {
+              return std::vector<array>{fast::rms_norm(in[0], w, 1e-5f, s)};
+            },
+            {a},
+            {t})
+            .second,
+        s);
+  }
+
+  SUBCASE("custom_function keeps the stream of its function") {
+    auto y = full({4, 5}, 2.0f, float32, s);
+    auto ct = ones({4, 5}, float32, s);
+    auto t = ones({4, 5}, float32, s);
+    std::function<std::vector<array>(const std::vector<array>&)> fun =
+        [&](const std::vector<array>& in) {
+          return std::vector<array>{multiply(in[0], in[1], s)};
+        };
+    std::function<std::vector<array>(
+        const std::vector<array>&,
+        const std::vector<array>&,
+        const std::vector<array>&)>
+        fun_vjp = [&](const std::vector<array>& primals,
+                      const std::vector<array>& cotangents,
+                      const std::vector<array>&) {
+          return std::vector<array>{
+              multiply(cotangents[0], primals[1], s),
+              multiply(cotangents[0], primals[0], s)};
+        };
+    auto f = custom_function(fun, fun_vjp);
+    check_all(f({a, y}), s);
+    check_all(
+        vjp([&](const std::vector<array>& in) { return f(in); }, {a, y}, {ct})
+            .second,
+        s);
+    check_all(
+        jvp([&](const std::vector<array>& in) { return f({in[0], y}); },
+            {a},
+            {t})
+            .second,
+        s);
+  }
+
+  SUBCASE("vmap output fix-ups follow the traced op") {
+    auto x = ones({2, 3}, float32, s);
+    eval(x);
+    auto dflt = default_stream(default_device());
+    // Identity with a moved output axis has no traced op: the active default.
+    auto id =
+        vmap([](const std::vector<array>& in) { return in; }, {0}, {1})({x});
+    CHECK_EQ(id[0].primitive().stream(), dflt);
+    // An op on s keeps the moved axis on s even with an evaluated input.
+    check_all(
+        vmap(
+            [&](const std::vector<array>& in) {
+              return std::vector<array>{abs(in[0], s)};
+            },
+            {0},
+            {1})({x}),
+        s);
+    // An output with no input dependency follows its own stream.
+    check_all(
+        vmap([&](const std::vector<array>& in) {
+          return std::vector<array>{ones({3}, float32, s)};
+        })({x}),
+        s);
+    // A constant with no stream at all lands on the active default.
+    auto other = new_stream(default_device());
+    set_default_stream(other);
+    auto c = vmap([](const std::vector<array>& in) {
+      return std::vector<array>{array({1.0f, 2.0f, 3.0f})};
+    })({x});
+    set_default_stream(dflt);
+    check_all(c, other);
+  }
+
+  SUBCASE("vmap passthrough outputs") {
+    auto p = full({3}, 2.0f, float32, s);
+    auto x = ones({2, 3}, float32, s);
+    auto f = [&](const std::vector<array>& in) {
+      return std::vector<array>{in[0], abs(in[1], s)};
+    };
+    // A lazy passthrough keeps its own stream.
+    check_all(vmap(f, {-1, 0}, {0, 0})({p, x}), s);
+    // An evaluated passthrough has no stream: the active default.
+    eval(p);
+    auto outs = vmap(f, {-1, 0}, {0, 0})({p, x});
+    check_stream(outs[0], default_stream(default_device()));
+    check_stream(outs[1], s);
+  }
 }

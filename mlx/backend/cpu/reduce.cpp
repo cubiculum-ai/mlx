@@ -227,7 +227,12 @@ void contiguous_reduce_block(
 }
 
 template <typename T, typename U, typename Op>
-void contiguous_reduce(const T* x, U* accumulator, int64_t size, Op op, U init) {
+void contiguous_reduce(
+    const T* x,
+    U* accumulator,
+    int64_t size,
+    Op op,
+    U init) {
   if constexpr (cascade_sum<U, Op>) {
     // Each block sums from init in the lanes, then adds into the accumulator.
     for (; size > sum_block; size -= sum_block, x += sum_block) {

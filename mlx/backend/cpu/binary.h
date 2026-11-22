@@ -162,7 +162,7 @@ void binary_op_dispatch_dims(
 #endif // MLX_USE_HIGHWAY_KERNELS
   auto stride = out_strides[dim - 4];
 #if !defined(MLX_USE_HIGHWAY_KERNELS)
-  for (int64_t elem = 0; elem < size; elem += stride) {
+  for (size_t elem = 0; elem < size; elem += stride) {
     binary_op_dims<T, U, Op, 3, Strided>(
         a + a_it.loc,
         b + b_it.loc,
