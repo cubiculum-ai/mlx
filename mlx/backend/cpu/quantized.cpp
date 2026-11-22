@@ -1,4 +1,6 @@
 // Copyright © 2023-2026 Apple Inc.
+#if !defined(MLX_USE_HIGHWAY_KERNELS)
+// Builds with Highway compile quantized_highway_backend.cpp instead.
 
 #include <cstring>
 
@@ -1501,3 +1503,4 @@ void GatherQQMM::eval_cpu(const std::vector<array>& inputs, array& out) {
 }
 
 } // namespace mlx::core
+#endif // !defined(MLX_USE_HIGHWAY_KERNELS)
