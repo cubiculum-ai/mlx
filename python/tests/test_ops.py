@@ -1343,6 +1343,26 @@ class TestOps(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.erfinv(z)
 
+    def test_erf_relative_accuracy(self):
+        # Near 0, erf(x) is about 1.128 x: 1 - erfc(x) is not accurate there.
+        x = np.logspace(-30, 1, 2000, dtype=np.float64).astype(np.float32)
+        x = np.concatenate([-x[::-1], [-0.0, 0.0], x])
+        expected = np.array([math.erf(float(v)) for v in x])
+        ulp = np.spacing(np.abs(expected).astype(np.float32)).astype(np.float64)
+        out = np.array(mx.erf(mx.array(x))).astype(np.float64)
+        self.assertLessEqual(np.max(np.abs(out - expected) / ulp), 4.0)
+
+        x16 = x.astype(np.float16)
+        expected = np.array([math.erf(float(v)) for v in x16])
+        ulp = np.spacing(np.abs(expected).astype(np.float16)).astype(np.float64)
+        out = np.array(mx.erf(mx.array(x16))).astype(np.float64)
+        self.assertLessEqual(np.max(np.abs(out - expected) / ulp), 1.0)
+
+        special = mx.erf(mx.array([float("inf"), -float("inf"), float("nan")]))
+        self.assertEqual(special[0].item(), 1.0)
+        self.assertEqual(special[1].item(), -1.0)
+        self.assertTrue(math.isnan(special[2].item()))
+
     def test_erfinv(self):
         inputs = [-5.0, -1.0, 0.5, 0.0, 0.5, 1.0, 5.0]
         x = mx.array(inputs)
@@ -1399,10 +1419,22 @@ class TestOps(mlx_tests.MLXTestCase):
 
         self.assertTrue(np.allclose(result, expected))
 
+        a = math.pi
+        result = mx.degrees(a)
+        expected = np.degrees(a, dtype=np.float32)
+
+        self.assertTrue(np.allclose(result, expected))
+
     def test_radians(self):
         a = mx.array([0.0, 45.0, 90.0, 180.0, 270.0, 360.0])
         result = mx.radians(a)
         expected = np.radians(a, dtype=np.float32)
+
+        self.assertTrue(np.allclose(result, expected))
+
+        a = 45.0
+        result = mx.degrees(a)
+        expected = np.degrees(a, dtype=np.float32)
 
         self.assertTrue(np.allclose(result, expected))
 
@@ -3665,6 +3697,23 @@ class TestOps(mlx_tests.MLXTestCase):
             mx.outer,
             np.outer,
         )
+
+    def test_float_floor_divide_floors_the_exact_quotient(self):
+        # x / y rounded to its type can reach the next integer (1 / 0.1 is 10
+        # in float32). The quotient is the floor of the exact one, as in NumPy.
+        rng = np.random.default_rng(0)
+        for t in (np.float16, np.float32):
+            a = rng.uniform(1, 100, 4096).astype(t)
+            b = rng.uniform(1, 100, 4096).astype(t)
+            q_np, r_np = np.divmod(a, b)
+            q, r = mx.divmod(mx.array(a), mx.array(b))
+            self.assertTrue(np.array_equal(np.array(q), q_np), msg=f"{t}")
+            self.assertTrue(np.allclose(np.array(r), r_np), msg=f"{t}")
+            self.assertTrue(
+                np.array_equal(np.array(mx.array(a) // mx.array(b)), q_np), msg=f"{t}"
+            )
+        x, y = mx.array([1.0, -1.0, 1.0]), mx.array([0.1, 0.1, -0.1])
+        self.assertEqual((x // y).tolist(), [9.0, -10.0, -10.0])
 
     def test_divmod(self):
         # A few sizes for the inputs with and without broadcasting
