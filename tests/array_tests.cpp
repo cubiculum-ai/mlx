@@ -1,11 +1,15 @@
 // Copyright © 2023 Apple Inc.
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <limits>
 #include <sstream>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "doctest/doctest.h"
@@ -585,7 +589,8 @@ TEST_CASE("test array shared buffer") {
   Shape shape = {2, 2};
   auto n_elem = shape[0] * shape[1];
 
-  allocator::Buffer buf_b = allocator::malloc(n_elem * sizeof(float));
+  allocator::Buffer buf_b =
+      allocator::allocator().malloc(n_elem * sizeof(float));
   void* buf_b_ptr = buf_b.raw_ptr();
   float* float_buf_b = (float*)buf_b_ptr;
 
@@ -598,11 +603,11 @@ TEST_CASE("test array shared buffer") {
   auto deleter = [float_buf_b](allocator::Buffer buf) {
     CHECK_EQ(float_buf_b, (float*)buf.raw_ptr());
     CHECK_EQ(float_buf_b[0], ((float*)buf.raw_ptr())[0]);
-    allocator::free(buf);
+    allocator::allocator().free(buf);
   };
 
   array a = ones(shape, float32);
-  array b = array(buf_b, shape, float32, deleter);
+  array b = array(allocator::Data(buf_b, deleter), shape, float32);
 
   eval(a + b);
 }
@@ -629,11 +634,11 @@ TEST_CASE("test make array from user buffer") {
   int size = 4096;
   std::vector<int> buffer(size, 0);
 
-  int count = 0;
-  auto deleter = [&count, data = buffer.data()](void* ptr) {
+  auto count = std::make_shared<std::atomic<int>>(0);
+  auto deleter = [count, data = buffer.data()](void* ptr) {
     // make sure pointer is correct
     if (ptr == data) {
-      count++;
+      ++*count;
     }
   };
 
@@ -647,8 +652,24 @@ TEST_CASE("test make array from user buffer") {
     auto expected = ones({4096});
     CHECK(array_equal(b, expected).item<bool>());
   }
-  // deleter should always get called
-  CHECK_EQ(count, 1);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (*count == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  CHECK_EQ(*count, 1);
+}
+
+TEST_CASE("test user buffer is not donated") {
+  int size = 4096;
+  std::vector<float> buffer(size, 1.0f);
+  auto out = exp(array(buffer.data(), Shape{size}, float32, [](void*) {}));
+  eval(out);
+  CHECK_EQ(buffer[0], 1.0f);
+}
+
+TEST_CASE("test null deleter is not owned") {
+  allocator::Data data(allocator::Buffer(nullptr), nullptr);
+  CHECK_FALSE(data.is_owned());
 }
 
 TEST_CASE("test negative indexing for shape/strides") {
