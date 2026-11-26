@@ -177,6 +177,7 @@ class TestDtypes(mlx_tests.MLXTestCase):
             float(np.finfo(np.float32).smallest_normal),
         )
         self.assertEqual(mx.finfo(mx.float32).dtype, mx.float32)
+        self.assertEqual(mx.finfo(mx.array(1.0, dtype=mx.float16)).dtype, mx.float16)
 
         self.assertEqual(mx.finfo(mx.float16).min, np.finfo(np.float16).min)
         self.assertEqual(mx.finfo(mx.float16).max, np.finfo(np.float16).max)
@@ -209,6 +210,10 @@ class TestDtypes(mlx_tests.MLXTestCase):
         self.assertEqual(mx.iinfo(mx.uint32).min, np.iinfo(np.uint32).min)
         self.assertEqual(mx.iinfo(mx.uint32).max, np.iinfo(np.uint32).max)
         self.assertEqual(mx.iinfo(mx.int8).dtype, mx.int8)
+
+        for t in [mx.int8, mx.uint16, mx.int32, mx.uint64]:
+            self.assertEqual(mx.iinfo(t).bits, t.size * 8)
+        self.assertEqual(mx.iinfo(mx.array(1, dtype=mx.int16)).dtype, mx.int16)
 
     def test_result_type(self):
         self.assertEqual(mx.result_type(mx.int8, mx.int16), mx.int16)
@@ -2503,7 +2508,7 @@ class TestArray(mlx_tests.MLXTestCase):
         self.assertEqual(y.tolist(), [0.0, 1.0, 2.0])
 
     @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
-    def test_torch_mps_dlpack_zero_copy_shares_updates(self):
+    def test_torch_mps_dlpack_zero_copy_one_way_updates(self):
         assert torch is not None
         x = torch.arange(12, device="mps", dtype=torch.float32).reshape(3, 4)
         torch.mps.synchronize()
@@ -2515,7 +2520,8 @@ class TestArray(mlx_tests.MLXTestCase):
 
         y += 10
         mx.eval(y)
-        self.assertEqual(x.cpu().numpy().tolist(), y.tolist())
+        self.assertEqual(y.tolist(), [[10.0] * 4] * 3)
+        self.assertEqual(x.cpu().numpy().tolist(), [[0.0] * 4] * 3)
 
     @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
     def test_torch_mps_dlpack_matching_dtype_argument_shares_updates(self):
@@ -2680,7 +2686,7 @@ class TestArray(mlx_tests.MLXTestCase):
         self.assertEqual(x.tolist(), [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 6.0, 7.0])
 
     @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
-    def test_from_dlpack_torch_mps_copy_none_shares_updates(self):
+    def test_from_dlpack_torch_mps_copy_none_one_way_updates(self):
         assert torch is not None
         x = torch.arange(3, device="mps", dtype=torch.float32)
         torch.mps.synchronize()
@@ -2692,7 +2698,8 @@ class TestArray(mlx_tests.MLXTestCase):
 
         y += 10
         mx.eval(y)
-        self.assertEqual(x.cpu().numpy().tolist(), [10.0, 10.0, 10.0])
+        self.assertEqual(y.tolist(), [10.0, 10.0, 10.0])
+        self.assertEqual(x.cpu().numpy().tolist(), [0.0, 0.0, 0.0])
 
     @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
     def test_from_dlpack_torch_mps_copy_false_shares_updates(self):
