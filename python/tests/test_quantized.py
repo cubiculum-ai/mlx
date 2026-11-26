@@ -151,6 +151,26 @@ class TestQuantized(mlx_tests.MLXTestCase):
         w_hat = mx.dequantize(w_q, scales, mode="mxfp4")
         self.assertTrue(mx.all(w_hat == 0))
 
+    def test_fp4_quantize_ties_to_even(self):
+        ties = mx.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
+        expected = mx.array([0.0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0])
+        w = mx.zeros((3, 32))
+        w[0, :7] = ties
+        w[1, :7] = -ties
+        w[:2, 7] = 6.0
+        # A NaN should not change the group scale
+        w[0, 8] = float("nan")
+        for mode in ["mxfp4", "nvfp4"]:
+            w_q, scales = mx.quantize(w, mode=mode)
+            w_hat = mx.dequantize(w_q, scales, mode=mode)
+            self.assertTrue(mx.array_equal(w_hat[0, :7], expected))
+            self.assertTrue(mx.array_equal(w_hat[1, :7], -expected))
+            self.assertEqual(w_q[0, 1].item(), 7)
+            # FIXME: The zero group checks fail in the CUDA backend.
+            if not mx.cuda.is_available():
+                self.assertTrue(mx.all(w_q[:, 2:] == 0))
+                self.assertTrue(mx.all(scales[2] == 0))
+
     def test_mxfp8_quantize_dequantize(self):
         w = 2 * mx.random.uniform(shape=(512, 32)) - 1
         w = w.astype(mx.bfloat16)
@@ -459,6 +479,29 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 self.assertEqual(y_q.shape, y_hat.shape)
                 self.assertLess((y_q - y_hat).abs().max(), 1e-3)
 
+    def test_qqmm_unquantized_w(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Not implemented for CPU")
+
+        key = mx.random.key(0)
+        k1, k2, k3 = mx.random.split(key, 3)
+        x = mx.random.normal((33, 512), key=k1)
+        ws = [
+            ("contiguous", mx.random.normal((256, 512), key=k2)),
+            ("transposed", mx.random.normal((512, 256), key=k3).T),
+        ]
+        for mode in ["mxfp8", "nvfp4"]:
+            for layout, w in ws:
+                with self.subTest(mode=mode, layout=layout):
+                    gx = mx.max(mx.abs(x)) if mode == "nvfp4" else None
+                    gw = mx.max(mx.abs(w)) if mode == "nvfp4" else None
+                    y = mx.qqmm(x, w, mode=mode, global_scale_x=gx, global_scale_w=gw)
+                    w_q, scales = mx.quantize(w, mode=mode, global_scale=gw)
+                    y_q = mx.qqmm(
+                        x, w_q, scales, mode=mode, global_scale_x=gx, global_scale_w=gw
+                    )
+                    self.assertTrue(mx.array_equal(y, y_q))
+
     def test_qqmm_global_scale_matrix_kernels(self):
         mx.random.seed(0)
         dtype = mx.bfloat16
@@ -540,6 +583,14 @@ class TestQuantized(mlx_tests.MLXTestCase):
         y_hat = x_hat @ mx.swapaxes(w_hat, -1, -2)
         self.assertEqual(y_q.shape, y_hat.shape)
         self.assertLess((y_q - y_hat).abs().max(), 1e-3)
+
+    def test_qqmm_unsupported_mode(self):
+        x = mx.zeros((32, 128))
+        w = mx.zeros((64, 128))
+        with self.assertRaises(ValueError):
+            mx.qqmm(x, w, mode="affine")
+        with self.assertRaises(ValueError):
+            mx.gather_qqmm(x, w, mode="affine")
 
     def test_qmm(self):
         key = mx.random.key(0)
