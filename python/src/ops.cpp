@@ -1,10 +1,5 @@
 // Copyright © 2023-2024 Apple Inc.
 
-#include <limits>
-#include <numeric>
-#include <ostream>
-#include <variant>
-
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -12,6 +7,11 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
+
+#include <limits>
+#include <numeric>
+#include <ostream>
+#include <variant>
 
 #include "mlx/einsum.h"
 #include "mlx/ops.h"
@@ -271,12 +271,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def abs(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def abs(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise absolute value.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The absolute value of ``a``.
@@ -290,15 +290,39 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def sign(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def sign(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise sign.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The sign of ``a``.
+      )pbdoc");
+  m.def(
+      "signbit",
+      [](const ScalarOrArray& a, mx::StreamOrDevice s) {
+        return mx::signbit(to_array(a), s);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def signbit(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Test whether the sign bit is set for each element.
+
+        Negative zero and NaNs with a set sign bit return ``True``.
+        Unsigned integers and booleans return ``False``.
+
+        Args:
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
+
+        Returns:
+            array: A boolean array with the same shape as ``a``,
+            containing ``True`` where the sign bit is set and ``False``
+            otherwise.
       )pbdoc");
   m.def(
       "positive",
@@ -349,7 +373,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def add(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def add(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise addition.
 
@@ -376,7 +400,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def subtract(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def subtract(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise subtraction.
 
@@ -403,7 +427,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def multiply(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def multiply(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise multiplication.
 
@@ -430,7 +454,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def divide(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def divide(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise division.
 
@@ -457,7 +481,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def divmod(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def divmod(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise quotient and remainder.
 
@@ -485,7 +509,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def floor_divide(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def floor_divide(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise integer division.
 
@@ -512,7 +536,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def remainder(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def remainder(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise remainder of division.
 
@@ -540,7 +564,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def equal(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def equal(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise equality.
 
@@ -567,7 +591,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def not_equal(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def not_equal(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise not equal.
 
@@ -594,7 +618,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def less(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def less(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise less than.
 
@@ -621,7 +645,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def less_equal(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def less_equal(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise less than or equal.
 
@@ -648,7 +672,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def greater(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def greater(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise greater than.
 
@@ -675,7 +699,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def greater_equal(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def greater_equal(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise greater or equal.
 
@@ -704,7 +728,7 @@ void init_ops(nb::module_& m) {
       "equal_nan"_a = false,
       "stream"_a = nb::none(),
       nb::sig(
-          "def array_equal(a: scalar | array, b: scalar | array, equal_nan: bool = False, stream: StreamOrDevice = None) -> array"),
+          "def array_equal(a: scalar | array, b: scalar | array, *, equal_nan: bool = False, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Array equality check.
 
@@ -746,6 +770,9 @@ void init_ops(nb::module_& m) {
         - All but the last two dimensions of each input are broadcast with one another using
           standard numpy-style broadcasting semantics.
 
+        Only inexact types are supported. The promoted type of ``a`` and ``b``
+        must be floating point or complex.
+
         Args:
             a (array): Input array or scalar.
             b (array): Input array or scalar.
@@ -779,12 +806,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def square(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def square(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise square.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The square of ``a``.
@@ -798,12 +825,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def sqrt(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def sqrt(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise square root.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The square root of ``a``.
@@ -817,12 +844,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def rsqrt(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def rsqrt(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise reciprocal and square root.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: One over the square root of ``a``.
@@ -836,12 +863,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def reciprocal(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def reciprocal(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise reciprocal.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The reciprocal of ``a``.
@@ -855,12 +882,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def logical_not(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def logical_not(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise logical not.
 
         Args:
-            a (array): Input array or scalar.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The boolean array containing the logical not of ``a``.
@@ -875,13 +902,13 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def logical_and(a: array, b: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def logical_and(a: scalar | array, b: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise logical and.
 
         Args:
-            a (array): First input array or scalar.
-            b (array): Second input array or scalar.
+            a (array or scalar): First input array or scalar.
+            b (array or scalar): Second input array or scalar.
 
         Returns:
             array: The boolean array containing the logical and of ``a`` and ``b``.
@@ -897,13 +924,13 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def logical_or(a: array, b: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def logical_or(a: scalar | array, b: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise logical or.
 
         Args:
-            a (array): First input array or scalar.
-            b (array): Second input array or scalar.
+            a (array or scalar): First input array or scalar.
+            b (array or scalar): Second input array or scalar.
 
         Returns:
             array: The boolean array containing the logical or of ``a`` and ``b``.
@@ -967,12 +994,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def exp(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def exp(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise exponential.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The exponential of ``a``.
@@ -1048,12 +1075,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def sin(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def sin(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise sine.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The sine of ``a``.
@@ -1067,12 +1094,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def cos(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def cos(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise cosine.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The cosine of ``a``.
@@ -1086,12 +1113,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def tan(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def tan(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise tangent.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The tangent of ``a``.
@@ -1105,12 +1132,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def arcsin(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def arcsin(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise inverse sine.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The inverse sine of ``a``.
@@ -1124,12 +1151,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def arccos(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def arccos(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise inverse cosine.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The inverse cosine of ``a``.
@@ -1143,12 +1170,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def arctan(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def arctan(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise inverse tangent.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The inverse tangent of ``a``.
@@ -1186,12 +1213,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def sinh(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def sinh(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise hyperbolic sine.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The hyperbolic sine of ``a``.
@@ -1205,12 +1232,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def cosh(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def cosh(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise hyperbolic cosine.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The hyperbolic cosine of ``a``.
@@ -1224,12 +1251,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def tanh(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def tanh(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise hyperbolic tangent.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The hyperbolic tangent of ``a``.
@@ -1338,12 +1365,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def log(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def log(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise natural logarithm.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The natural logarithm of ``a``.
@@ -1357,12 +1384,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def log2(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def log2(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise base-2 logarithm.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The base-2 logarithm of ``a``.
@@ -1376,12 +1403,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def log10(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def log10(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise base-10 logarithm.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The base-10 logarithm of ``a``.
@@ -1395,12 +1422,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def log1p(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def log1p(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise natural log of one plus the array.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The natural logarithm of one plus ``a``.
@@ -2400,12 +2427,13 @@ void init_ops(nb::module_& m) {
       nb::arg(),
       nb::kw_only(),
       "stream"_a = nb::none(),
-      nb::sig("def isnan(a: array, stream: StreamOrDevice = None) -> array"),
+      nb::sig(
+          "def isnan(a: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Return a boolean array indicating which elements are NaN.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The boolean array indicating which elements are NaN.
@@ -2418,12 +2446,13 @@ void init_ops(nb::module_& m) {
       nb::arg(),
       nb::kw_only(),
       "stream"_a = nb::none(),
-      nb::sig("def isinf(a: array, stream: StreamOrDevice = None) -> array"),
+      nb::sig(
+          "def isinf(a: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Return a boolean array indicating which elements are +/- inifnity.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The boolean array indicating which elements are +/- infinity.
@@ -2436,14 +2465,15 @@ void init_ops(nb::module_& m) {
       nb::arg(),
       nb::kw_only(),
       "stream"_a = nb::none(),
-      nb::sig("def isfinite(a: array, stream: StreamOrDevice = None) -> array"),
+      nb::sig(
+          "def isfinite(a: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Return a boolean array indicating which elements are finite.
 
         An element is finite if it is not infinite or NaN.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The boolean array indicating which elements are finite.
@@ -2456,12 +2486,13 @@ void init_ops(nb::module_& m) {
       nb::arg(),
       nb::kw_only(),
       "stream"_a = nb::none(),
-      nb::sig("def isposinf(a: array, stream: StreamOrDevice = None) -> array"),
+      nb::sig(
+          "def isposinf(a: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Return a boolean array indicating which elements are positive infinity.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
             stream (StreamOrDevice): Optional stream or device.
 
         Returns:
@@ -2475,12 +2506,13 @@ void init_ops(nb::module_& m) {
       nb::arg(),
       nb::kw_only(),
       "stream"_a = nb::none(),
-      nb::sig("def isneginf(a: array, stream: StreamOrDevice = None) -> array"),
+      nb::sig(
+          "def isneginf(a: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Return a boolean array indicating which elements are negative infinity.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
             stream (StreamOrDevice): Optional stream or device.
 
         Returns:
@@ -2736,6 +2768,37 @@ void init_ops(nb::module_& m) {
 
         Returns:
             array: The output array with the corresponding axes reduced.
+      )pbdoc");
+  m.def(
+      "minmax",
+      [](const mx::array& a,
+         const IntOrVec& axis,
+         bool keepdims,
+         mx::StreamOrDevice s) -> std::tuple<mx::array, mx::array> {
+        auto axes = get_reduce_axes(axis, a.ndim());
+        return mx::minmax(a, axes, keepdims, s);
+      },
+      nb::arg(),
+      "axis"_a = nb::none(),
+      "keepdims"_a = false,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def minmax(a: array, /, axis: None | int | Sequence[int] = None, keepdims: bool = False, *, stream: StreamOrDevice = None) -> tuple[array, array]"),
+      R"pbdoc(
+        Return the minimum and maximum over the given axes.
+
+        Equivalent to calling :func:`min` and :func:`max` separately.
+
+        Args:
+            a (array): Input array.
+            axis (int or list(int), optional): Axis or axes to reduce over.
+              If unspecified, reduce over the entire array.
+            keepdims (bool, optional): Keep reduced axes as singleton
+              dimensions. Default: ``False``.
+
+        Returns:
+            tuple(array, array): The minimum and maximum arrays, in that order.
       )pbdoc");
   m.def(
       "logcumsumexp",
@@ -3258,6 +3321,108 @@ void init_ops(nb::module_& m) {
             array: The top ``k`` elements from the input.
       )pbdoc");
   m.def(
+      "unique",
+      [](const mx::array& a,
+         int size,
+         bool return_index,
+         bool return_inverse,
+         bool return_counts,
+         const std::optional<ScalarOrArray>& fill_value,
+         mx::StreamOrDevice s) -> nb::object {
+        std::optional<mx::array> fill_value_ = std::nullopt;
+        if (fill_value) {
+          fill_value_ = to_array(fill_value.value(), a.dtype());
+        }
+        auto out = mx::unique(
+            a,
+            size,
+            return_index,
+            return_inverse,
+            return_counts,
+            fill_value_,
+            s);
+        if (out.size() == 1) {
+          return nb::cast(out.at(0));
+        }
+        nb::list result;
+        for (auto& o : out) {
+          result.append(o);
+        }
+        return nb::tuple(result);
+      },
+      nb::arg(),
+      "size"_a,
+      "return_index"_a = false,
+      "return_inverse"_a = false,
+      "return_counts"_a = false,
+      "fill_value"_a = nb::none(),
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def unique(a: array, /, size: int, return_index: bool = False, return_inverse: bool = False, return_counts: bool = False, fill_value: scalar | array | None = None, *, stream: StreamOrDevice = None) -> array | tuple[array, ...]"),
+      R"pbdoc(
+        Returns the sorted unique elements of the flattened array.
+
+        The shape of the output does not depend on the values in ``a``, so
+        ``a`` is not evaluated. Unlike NumPy, the size is never inferred from
+        the values and must be provided.
+
+        Entries past the last unique element hold ``fill_value`` and their
+        count is ``0``, so ``mx.sum(counts > 0)`` gives the number of unique
+        elements as long as the output is not truncated.
+
+        A truncated output keeps the smallest ``size`` unique elements, and
+        ``index``, ``inverse`` and ``counts`` then stop describing all of ``a``,
+        and ``inverse`` and ``counts`` stop agreeing with each other: the counts
+        of the dropped elements are gone, while their indices in ``inverse`` are
+        clamped to the last entry.
+        ``inverse`` is meaningless for a ``size`` of ``0``, since there is no
+        element left for it to point at.
+
+        This op builds on ``mx.sort``, so a ``bool`` input needs the CPU
+        stream, which is where ``mx.sort`` supports it.
+
+        Args:
+            a (array): Input array.
+            size (int): The size of the output. If the size is smaller than
+              the number of unique elements of ``a``, the output is truncated.
+              If it is larger, the output is padded with ``fill_value``.
+            return_index (bool, optional): If ``True``, also return the index
+              in the flattened ``a`` of the first occurrence of each unique
+              element. Default: ``False``.
+            return_inverse (bool, optional): If ``True``, also return the
+              indices of the unique array that rebuild ``a``. The indices have
+              the same shape as ``a``. Default: ``False``.
+            return_counts (bool, optional): If ``True``, also return the number
+              of times each unique element occurs in ``a``. Default: ``False``.
+            fill_value (scalar or array, optional): The value of the entries
+              past the last unique element. If ``None``, this defaults to the
+              first of the sorted unique elements. Default: ``None``.
+
+        Returns:
+            array or tuple(array, ...): The sorted unique elements. If any of
+            ``return_index``, ``return_inverse`` or ``return_counts`` is
+            ``True``, a tuple with the requested arrays in the order values,
+            index, inverse, counts.
+
+        Example:
+            >>> a = mx.array([2, 1, 2, 3, 1])
+            >>> mx.unique(a, 3)
+            array([1, 2, 3], dtype=int32)
+            >>> mx.unique(a, 5)
+            array([1, 2, 3, 1, 1], dtype=int32)
+            >>> values, index, inverse, counts = mx.unique(
+            ...     a, 4, True, True, True, fill_value=0)
+            >>> values
+            array([1, 2, 3, 0], dtype=int32)
+            >>> index
+            array([1, 0, 3, 1], dtype=uint32)
+            >>> inverse
+            array([1, 0, 1, 2, 0], dtype=uint32)
+            >>> counts
+            array([2, 2, 1, 0], dtype=int32)
+      )pbdoc");
+  m.def(
       "broadcast_to",
       [](const ScalarOrArray& a, const mx::Shape& shape, mx::StreamOrDevice s) {
         return mx::broadcast_to(to_array(a), shape, s);
@@ -3283,7 +3448,9 @@ void init_ops(nb::module_& m) {
   m.def(
       "broadcast_arrays",
       [](const nb::args& args, mx::StreamOrDevice s) {
-        return broadcast_arrays(nb::cast<std::vector<mx::array>>(args), s);
+        return nb::tuple(
+            nb::cast(
+                broadcast_arrays(nb::cast<std::vector<mx::array>>(args), s)));
       },
       nb::arg(),
       nb::kw_only(),
@@ -3802,14 +3969,34 @@ void init_ops(nb::module_& m) {
       )pbdoc");
   m.def(
       "diff",
-      &mx::diff,
+      [](const mx::array& a,
+         int n,
+         int axis,
+         const std::optional<mx::array>& prepend,
+         const std::optional<mx::array>& append,
+         mx::StreamOrDevice s) {
+        if (!prepend && !append) {
+          return mx::diff(a, n, axis, s);
+        }
+        std::vector<mx::array> parts;
+        if (prepend) {
+          parts.push_back(*prepend);
+        }
+        parts.push_back(a);
+        if (append) {
+          parts.push_back(*append);
+        }
+        return mx::diff(mx::concatenate(parts, axis, s), n, axis, s);
+      },
       nb::arg(),
       "n"_a = 1,
       "axis"_a = -1,
       nb::kw_only(),
+      "prepend"_a = nb::none(),
+      "append"_a = nb::none(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def diff(a: array, /, n: int = 1, axis: int = -1, *, stream: StreamOrDevice = None) -> array"),
+          "def diff(a: array, /, n: int = 1, axis: int = -1, *, prepend: array | None = None, append: array | None = None, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         The n-th discrete difference along the given axis.
 
@@ -3818,6 +4005,10 @@ void init_ops(nb::module_& m) {
             n (int, optional): The number of times to difference. Default: ``1``.
             axis (int, optional): The axis along which to difference.
               Default: ``-1``.
+            prepend (array, optional): Values to put before ``a``
+              along ``axis`` before the difference. Default: ``None``.
+            append (array, optional): Values to put after ``a``
+              along ``axis`` before the difference. Default: ``None``.
 
         Returns:
             array: The n-th differences.
@@ -3830,13 +4021,14 @@ void init_ops(nb::module_& m) {
       nb::arg(),
       nb::kw_only(),
       "stream"_a = nb::none(),
-      nb::sig("def conj(a: array, *, stream: StreamOrDevice = None) -> array"),
+      nb::sig(
+          "def conj(a: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Return the elementwise complex conjugate of the input.
         Alias for `mx.conjugate`.
 
         Args:
-          a (array): Input array
+          a (array or scalar): Input array or scalar
 
         Returns:
           array: The output array.
@@ -3850,13 +4042,13 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def conjugate(a: array, *, stream: StreamOrDevice = None) -> array"),
+          "def conjugate(a: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Return the elementwise complex conjugate of the input.
         Alias for `mx.conj`.
 
         Args:
-          a (array): Input array
+          a (array or scalar): Input array or scalar
 
         Returns:
           array: The output array.
@@ -4628,7 +4820,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def round(a: array, /, decimals: int = 0, stream: StreamOrDevice = None) -> array"),
+          "def round(a: scalar | array, /, decimals: int = 0, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Round to the given number of decimals.
 
@@ -4640,7 +4832,7 @@ void init_ops(nb::module_& m) {
           x = round(x * s) / s
 
         Args:
-          a (array): Input array
+          a (array or scalar): Input array or scalar
           decimals (int): Number of decimal places to round to. (default: 0)
 
         Returns:
@@ -4968,6 +5160,28 @@ void init_ops(nb::module_& m) {
 
         Returns:
           array: The result per segment of shape ``MxN``.
+      )pbdoc");
+  m.def(
+      "grouped_mm",
+      &mx::grouped_mm,
+      nb::arg(),
+      nb::arg(),
+      "token_offsets"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def grouped_mm(a: array, b: array, /, *, token_offsets: array, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Perform a matrix multiplication but segment the inner dimension and
+        save the result for each segment separately.
+
+        Args:
+          a (array): Input array of shape ``MxK``.
+          b (array): Input array of shape ``ExKxN``.
+          token_offsets (array): The offsets into the inner dimension for each segment.
+
+        Returns:
+          array: The result of shape ``MxN``.
       )pbdoc");
   m.def(
       "tensordot",
@@ -5584,7 +5798,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def bitwise_and(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def bitwise_and(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise bitwise and.
 
@@ -5611,7 +5825,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def bitwise_or(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def bitwise_or(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise bitwise or.
 
@@ -5638,7 +5852,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def bitwise_xor(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def bitwise_xor(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise bitwise xor.
 
@@ -5666,7 +5880,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def left_shift(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def left_shift(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise left shift.
 
@@ -5694,7 +5908,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def right_shift(a: scalar | array, b: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def right_shift(a: scalar | array, b: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise right shift.
 
@@ -5719,7 +5933,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def bitwise_invert(a: scalar | array, stream: StreamOrDevice = None) -> array"),
+          "def bitwise_invert(a: scalar | array, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise bitwise inverse.
 
@@ -5741,7 +5955,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def view(a: scalar | array, dtype: Dtype, stream: StreamOrDevice = None) -> array"),
+          "def view(a: scalar | array, dtype: Dtype, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         View the array as a different type.
 
@@ -5767,7 +5981,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def hadamard_transform(a: array, scale: float | None = None, stream: StreamOrDevice = None) -> array"),
+          "def hadamard_transform(a: array, scale: float | None = None, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Perform the Walsh-Hadamard transform along the final axis.
 
@@ -5836,6 +6050,9 @@ void init_ops(nb::module_& m) {
 
       Perform the Einstein summation convention on the operands.
 
+      Contractions are implemented with :func:`matmul` and have the same
+      requirements.
+
       Args:
         subscripts (str): The Einstein summation convention equation.
         *operands (array): The input arrays.
@@ -5894,12 +6111,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def real(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def real(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Returns the real part of a complex array.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The real part of ``a``.
@@ -5913,12 +6130,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def imag(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def imag(a: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Returns the imaginary part of a complex array.
 
         Args:
-            a (array): Input array.
+            a (array or scalar): Input array or scalar.
 
         Returns:
             array: The imaginary part of ``a``.
@@ -6022,9 +6239,9 @@ void init_ops(nb::module_& m) {
   m.def(
       "broadcast_shapes",
       [](const nb::args& shapes) {
-        if (shapes.size() == 0)
-          throw std::invalid_argument(
-              "[broadcast_shapes] Must provide at least one shape.");
+        if (shapes.size() == 0) {
+          return nb::tuple();
+        }
 
         mx::Shape result = nb::cast<mx::Shape>(shapes[0]);
         for (size_t i = 1; i < shapes.size(); ++i) {

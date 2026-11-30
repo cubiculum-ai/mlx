@@ -4,6 +4,7 @@
 #include <deque>
 #include <future>
 #include <numeric>
+#include <ranges>
 #include <set>
 #include <span>
 #include <sstream>
@@ -127,12 +128,18 @@ std::vector<std::pair<char, char>>& detail::InTracing::trace_stack() {
   static thread_local std::vector<std::pair<char, char>> trace_stack_;
   return trace_stack_;
 }
-thread_local int detail::InTracing::grad_counter{0};
+int& detail::InTracing::grad_counter() {
+  static thread_local int grad_counter_{0};
+  return grad_counter_;
+}
 int& detail::InExportTracing::counter() {
   static thread_local int counter_;
   return counter_;
 }
-thread_local int detail::RetainGraph::tracing_counter{0};
+int& detail::RetainGraph::tracing_counter() {
+  static thread_local int tracing_counter_{0};
+  return tracing_counter_;
+}
 
 array eval_impl(std::vector<array> outputs, bool async) {
   std::deque<array> tape;
@@ -241,7 +248,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
     }
 
     // Build the tape in BFS order with a width limit
-    int max_width = env::bfs_max_width();
+    int max_width = config::get("MLX_BFS_MAX_WIDTH", 20);
     dfs = std::stack<std::pair<std::reference_wrapper<array>, int>>();
     tape.push_back(synchronizer);
     for (int i = 0; !cache.empty() && (i < tape.size() || !dfs.empty());) {

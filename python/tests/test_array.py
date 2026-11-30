@@ -1,7 +1,6 @@
 # Copyright © 2023-2024 Apple Inc.
 
 import operator
-import os
 import pickle
 import platform
 import sys
@@ -666,7 +665,8 @@ class TestArray(mlx_tests.MLXTestCase):
             expected = mx.stack([x, y], axis=0)
             self.assertEqualArray(z, expected)
 
-            # check heterogeneous construction with mlx arrays and python primitive types
+            # check heterogeneous construction with mlx arrays and python primitive
+            # types
             x, y = mx.array([True], x_t), mx.array([False], y_t)
             z = mx.array([[x, [2.0]], [[3.0], y]])
             expected = mx.array([[[x.item()], [2.0]], [[3.0], [y.item()]]], z.dtype)
@@ -1079,10 +1079,13 @@ class TestArray(mlx_tests.MLXTestCase):
         self.assertEqual((a > 1).tolist(), [False, False, True])
         self.assertEqual((a >= 1).tolist(), [False, True, True])
 
-    def test_array_neg(self):
+    def test_array_unary_ops(self):
         a = mx.array([-1.0, 4.0, 0.0])
 
         self.assertEqual((-a).tolist(), [1.0, -4.0, 0.0])
+
+        self.assertEqual((+a).tolist(), [-1.0, 4.0, 0.0])
+        assert +a is not a
 
     def test_array_type_cast(self):
         a = mx.array([0.1, 2.3, -1.3])
@@ -1276,7 +1279,7 @@ class TestArray(mlx_tests.MLXTestCase):
             idx_mlx = [
                 mx.array(idx) if isinstance(idx, np.ndarray) else idx for idx in idx_np
             ]
-            slice_mlx = arr_mlx[tuple(idx_mlx)]
+            _slice_mlx = arr_mlx[tuple(idx_mlx)]
             self.assertTrue(
                 np.array_equal(arr_np[tuple(idx_np)], arr_mlx[tuple(idx_mlx)])
             )
@@ -1756,6 +1759,32 @@ class TestArray(mlx_tests.MLXTestCase):
         self.assertEqual(mx.zeros(4).at[idx[::-1]].add(upd).tolist(), expected)
         self.assertEqual(mx.zeros(4).at[idx].add(upd[::-1]).tolist(), expected)
 
+    def test_array_at_add_rows_half(self):
+        idx = mx.array([0, 2, 2, 5, -1, 0])
+        for dtype, atol in ((mx.float16, 1e-2), (mx.bfloat16, 1e-1)):
+            # Rows of part of a block, of several loop steps, of odd width, and
+            # updates that are offset by one element or reversed.
+            upds = [mx.random.normal((6, w)).astype(dtype) for w in (64, 66, 1026, 7)]
+            flat = mx.random.normal((6 * 64 + 1,)).astype(dtype)
+            upds += [flat[1:].reshape(6, 64), upds[0][::-1]]
+            for upd in upds:
+                a = mx.random.normal((8, upd.shape[1])).astype(dtype)
+                out = a.at[idx].add(upd).astype(mx.float32)
+                expected = a.astype(mx.float32).at[idx].add(upd.astype(mx.float32))
+                self.assertTrue(mx.allclose(out, expected, atol=atol))
+
+            # Many blocks add to the same rows (2-D uint32 indices), and a wide
+            # row is split over blocks. The sums of ones are exact.
+            ones_idx = mx.array([0, 3] * 128, mx.uint32).reshape(16, 16)
+            out = mx.zeros((4, 130), dtype)
+            out = out.at[ones_idx].add(mx.ones((16, 16, 130), dtype))
+            expected = mx.array([[128], [0], [0], [128]], dtype)
+            self.assertTrue(mx.array_equal(out, mx.broadcast_to(expected, out.shape)))
+            out = mx.zeros((2, 64, 1024), dtype)
+            out = out.at[mx.array([1, 1, 1, 1])].add(mx.ones((4, 64, 1024), dtype))
+            expected = mx.array([0, 4], dtype).reshape(2, 1, 1)
+            self.assertTrue(mx.array_equal(out, mx.broadcast_to(expected, out.shape)))
+
     @unittest.skipIf(not mx.is_available(mx.gpu), "No GPU available")
     def test_array_at_complex_add_gpu(self):
         n = 4096
@@ -2105,7 +2134,8 @@ class TestArray(mlx_tests.MLXTestCase):
                 self.assertEqual(mv_mx.shape, mv_np.shape, f"{mlx_dtype}{np_dtype}")
                 # correct buffer format for 8 byte (unsigned) 'long long' is Q/q, see
                 # https://docs.python.org/3.10/library/struct.html#format-characters
-                # numpy returns L/l, as 'long' is equivalent to 'long long' on 64bit machines, so q and l are equivalent
+                # numpy returns L/l, as 'long' is equivalent to 'long long' on 64bit
+                # machines, so q and l are equivalent
                 # see https://github.com/pybind/pybind11/issues/1908
                 if np_dtype == np.uint64:
                     self.assertEqual(mv_mx.format, "Q", f"{mlx_dtype}{np_dtype}")
@@ -2166,7 +2196,7 @@ class TestArray(mlx_tests.MLXTestCase):
         mv = memoryview(a)
         a = None
         self.assertIsNotNone(wr())
-        mv = None
+        del mv
         self.assertIsNone(wr())
 
     def test_buffer_protocol_eval_error(self):
@@ -2182,7 +2212,7 @@ class TestArray(mlx_tests.MLXTestCase):
         a_np = np.array(a, copy=False)
         a = None
         self.assertIsNotNone(wr())
-        a_np = None
+        del a_np
         self.assertIsNone(wr())
 
     def test_create_from_buffer(self):
@@ -2989,7 +3019,7 @@ class TestArray(mlx_tests.MLXTestCase):
         self.assertEqual(f"{b:.1f}", "0.4")
 
         with self.assertRaises(TypeError):
-            s = f"{a:.2f}"
+            f"{a:.2f}"
 
         a = mx.array([1, 2, 3])
         self.assertEqual(f"{a}", "array([1, 2, 3], dtype=int32)")
@@ -3044,6 +3074,41 @@ class TestArray(mlx_tests.MLXTestCase):
             x[: 2**32]
         with self.assertRaises(ValueError):
             x[2**32]
+
+    @unittest.skipUnless(sys.version_info >= (3, 15), "requires Python 3.15")
+    def test_frozen_types(self):
+        types = (
+            mx.array,
+            mx.Dtype,
+            mx.finfo,
+            mx.iinfo,
+            mx.ArrayAt,
+            mx.ArrayLike,
+            mx.ArrayIterator,
+            mx.Device,
+            mx.Stream,
+            mx.ThreadLocalStream,
+            mx.StreamContext,
+            mx.PrintOptions,
+            mx.custom_function,
+            mx.FunctionExporter,
+            mx.distributed.Group,
+        )
+        for bound_type in types:
+            with self.subTest(type=bound_type):
+                with self.assertRaises(TypeError):
+                    bound_type._test_attribute = None
+                with self.assertRaises(TypeError):
+                    bound_type.__doc__ = "modified"
+                with self.assertRaises(TypeError):
+                    del bound_type.__doc__
+
+    def test_array_subclass(self):
+        class Array(mx.array):
+            def total(self):
+                return self.sum().item()
+
+        self.assertEqual(Array([1, 2, 3]).total(), 6)
 
 
 if __name__ == "__main__":

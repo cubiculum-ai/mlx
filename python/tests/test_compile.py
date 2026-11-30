@@ -4,6 +4,7 @@ import gc
 import inspect
 import io
 import math
+import queue
 import threading
 from functools import partial, wraps
 from io import StringIO
@@ -91,7 +92,10 @@ class TestCompile(mlx_tests.MLXTestCase):
     def test_compile_float_constant_precision(self):
         x = mx.ones((4,), dtype=mx.float32)
         for constant in (1 / 3, 128**-0.5, 0.7071067811865476):
-            fun = lambda x, constant=constant: (x * x) * constant
+
+            def fun(x, constant=constant):
+                return (x * x) * constant
+
             self.assertTrue(mx.array_equal(mx.compile(fun)(x), fun(x)))
 
     def test_compile_tuple_output_in_thread(self):
@@ -165,6 +169,52 @@ class TestCompile(mlx_tests.MLXTestCase):
         if errors:
             raise errors[0]
         self.assertEqual(len(traces), 2)
+
+    def test_compile_release_after_calls_from_several_threads(self):
+        # Regression test: releasing a compiled function must erase its cache
+        # entries on all threads that called it, not only the last one.
+        scale = [1.0]
+
+        def fun(x):
+            return x * scale[0]
+
+        jobs = queue.Queue()
+        results = queue.Queue()
+
+        # Keep the worker alive. A thread deletes its cache when it exits.
+        def worker():
+            while (job := jobs.get()) is not None:
+                try:
+                    results.put(job())
+                except Exception as e:
+                    results.put(e)
+            mx.clear_streams()
+
+        def on_worker(job):
+            jobs.put(job)
+            return results.get(timeout=10)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+        # Cache entries match on the default stream, so make the worker's first.
+        x = mx.array(1.0)
+        on_worker(lambda: (x + 1).item())
+
+        fn = mx.compile(fun)
+        self.assertEqual(on_worker(lambda: fn(x).item()), 1.0)
+        self.assertEqual(fn(x).item(), 1.0)
+        del fn
+        gc.collect()
+
+        # Same function, so same id, but a new value to trace.
+        scale[0] = 2.0
+        fn = mx.compile(fun)
+        self.assertEqual(on_worker(lambda: fn(x).item()), 2.0)
+        self.assertEqual(fn(x).item(), 2.0)
+
+        jobs.put(None)
+        thread.join()
 
     def test_compile_grad(self):
         def loss_fn(x):
@@ -301,7 +351,7 @@ class TestCompile(mlx_tests.MLXTestCase):
             buf = io.StringIO()
             mx.export_to_dot(buf, outputs)
             buf.seek(0)
-            return len([l for l in buf.read().split() if "label" in l])
+            return len([line for line in buf.read().split() if "label" in line])
 
         x = mx.array(1.0)
         cfun = mx.compile(fun)
@@ -658,6 +708,39 @@ class TestCompile(mlx_tests.MLXTestCase):
         cfun = mx.compile(fun, shapeless=True)
         self.assertTrue(mx.array_equal(fun(x2), cfun(x2)))
 
+        # Reduced axis becoming size 1 at runtime (including CPU backend,
+        # non-contiguous views, and dtype-changing reductions)
+        for dev in [mx.cpu, mx.default_device()]:
+            with mx.stream(dev):
+                csum0 = mx.compile(lambda x: x.sum(axis=0), shapeless=True)
+                mx.eval(csum0(mx.ones((4, 8))))
+                out1 = csum0(mx.arange(8, dtype=mx.float32).reshape(1, 8))
+                mx.eval(out1)
+                self.assertEqual(out1.shape, (8,))
+                self.assertTrue(mx.array_equal(out1, mx.arange(8, dtype=mx.float32)))
+
+                # Strided singleton input
+                s_in = mx.arange(16, dtype=mx.float32).reshape(1, 16)[:, ::2]
+                out_s = csum0(s_in)
+                mx.eval(out_s)
+                self.assertTrue(mx.array_equal(out_s, s_in.sum(axis=0)))
+
+                # Bool -> int32 sum and float (-0.0) -> bool all
+                mx.eval(csum0(mx.ones((3, 4), dtype=mx.bool_)))
+                b_in = mx.array([[True, False, True, False]])
+                out_b = csum0(b_in)
+                mx.eval(out_b)
+                self.assertEqual(out_b.dtype, mx.int32)
+                self.assertTrue(mx.array_equal(out_b, b_in.sum(axis=0)))
+
+                call0 = mx.compile(lambda x: mx.all(x, axis=0), shapeless=True)
+                mx.eval(call0(mx.ones((3, 2), dtype=mx.float32)))
+                nz = mx.array([[-0.0, 1.5]], dtype=mx.float32)
+                out_all = call0(nz)
+                mx.eval(out_all)
+                self.assertEqual(out_all.dtype, mx.bool_)
+                self.assertTrue(mx.array_equal(out_all, mx.array([False, True])))
+
     def test_shapeless_compile_scan(self):
         ops = (mx.cumsum, mx.cumprod, mx.cummin, mx.cummax, mx.logcumsumexp)
         for op, axis, reverse, inclusive in product(
@@ -686,12 +769,82 @@ class TestCompile(mlx_tests.MLXTestCase):
                         self.assertEqual(trace_count, 1)
 
     def test_shapeless_compile_unflatten(self):
-        x = mx.zeros((1, 1, 4 * 32))
+        for axis, shape, transposed in product(
+            (0, 1, -1), ((2, -1), (-1, 2), (2, -1, 2), (-1,)), (False, True)
+        ):
+            with self.subTest(axis=axis, shape=shape, transposed=transposed):
+                trace_count = 0
 
+                def fun(x):
+                    nonlocal trace_count
+                    trace_count += 1
+                    return mx.unflatten(x, axis, shape)
+
+                cfun = mx.compile(fun, shapeless=True)
+                for n in (8, 12, 4, 0, 8):
+                    input_shape = [3, 3, 3]
+                    input_shape[axis] = n
+                    x = mx.arange(math.prod(input_shape)).reshape(input_shape)
+                    if transposed:
+                        x = mx.contiguous(x.T).T
+                    expected = mx.unflatten(x, axis, shape)
+                    actual = cfun(x)
+                    self.assertEqual(actual.shape, expected.shape)
+                    self.assertTrue(mx.array_equal(actual, expected))
+                    self.assertEqual(trace_count, 1)
+
+    def test_shapeless_compile_unflatten_invalid_shape(self):
+        for shape, invalid_sizes in (
+            ((2, -1), (3, 9)),
+            ((2, 4), (4, 12)),
+            ((8,), (4, 12)),
+        ):
+            with self.subTest(shape=shape):
+
+                def fun(x):
+                    return mx.unflatten(x, 0, shape)
+
+                cfun = mx.compile(fun, shapeless=True)
+                mx.eval(cfun(mx.arange(8)))
+                for n in invalid_sizes:
+                    with self.assertRaises(ValueError):
+                        cfun(mx.arange(n))
+                self.assertTrue(mx.array_equal(cfun(mx.arange(8)), fun(mx.arange(8))))
+
+        for shape in ((0, -1), (-1, 0), (-1, -1)):
+            with self.subTest(shape=shape):
+                with self.assertRaises(ValueError):
+                    mx.unflatten(mx.array([]), 0, shape)
+
+    def test_shapeless_compile_unflatten_inferred_axes(self):
         def fun(x):
-            return mx.unflatten(x, -1, (4, -1))
+            return mx.unflatten(x, 0, (2, -1)), mx.unflatten(x, 0, (-1, 4))
 
-        self.assertEqual(mx.compile(fun, shapeless=True)(x).shape, (1, 1, 4, 32))
+        cfun = mx.compile(fun, shapeless=True)
+        for n in (8, 12, 4):
+            x = mx.arange(n)
+            for actual, expected in zip(cfun(x), fun(x)):
+                self.assertEqual(actual.shape, expected.shape)
+                self.assertTrue(mx.array_equal(actual, expected))
+
+    def test_shapeless_compile_unflatten_transforms(self):
+        def fun(x):
+            return mx.unflatten(x, 0, (2, -1))
+
+        grad = mx.compile(mx.grad(lambda x: mx.sum(mx.square(fun(x)))), shapeless=True)
+        jvp = mx.compile(lambda x, t: mx.jvp(fun, [x], [t]), shapeless=True)
+        vmap = mx.compile(mx.vmap(fun), shapeless=True)
+        for n in (8, 12, 4):
+            x = mx.arange(n, dtype=mx.float32)
+            self.assertTrue(mx.array_equal(grad(x), 2 * x))
+            primal, tangent = jvp(x, mx.ones_like(x))
+            self.assertTrue(mx.array_equal(primal[0], fun(x)))
+            self.assertTrue(mx.array_equal(tangent[0], mx.ones((2, n // 2))))
+            batched = mx.stack([x, x + 1])
+            actual = vmap(batched)
+            expected = mx.stack([fun(x), fun(x + 1)])
+            self.assertEqual(actual.shape, expected.shape)
+            self.assertTrue(mx.array_equal(actual, expected))
 
     def test_shapeless_compile_gather(self):
         x = mx.zeros((1, 1, 32))
@@ -920,10 +1073,10 @@ class TestCompile(mlx_tests.MLXTestCase):
             return x + y.value
 
         with self.assertRaises(ValueError):
-            out = fun(mx.array(0.0), MyClass())
+            fun(mx.array(0.0), MyClass())
 
         with self.assertRaises(ValueError):
-            out = fun(mx.array(0.0), y=MyClass())
+            fun(mx.array(0.0), y=MyClass())
 
     def test_compile_create_list(self):
         @mx.compile
@@ -951,7 +1104,7 @@ class TestCompile(mlx_tests.MLXTestCase):
         self.assertTrue(mx.allclose(expected[0], out[0]))
         self.assertTrue(mx.allclose(expected[1], out[1]))
 
-        def fun(w1, w2, x):
+        def fun(w1, w2, x):  # noqa: F811
             x = x @ w1
             y = x @ w2
             x = x + y * y
@@ -1293,6 +1446,21 @@ class TestCompile(mlx_tests.MLXTestCase):
         self.assertEqual(out[0].shape, (3, 1, 4, 2))
         self.assertEqual(out[1].shape, (2, 2, 5))
 
+        # Empty tensor broadcast and incompatible broadcast shapes in fused kernels
+        cfun = mx.compile(lambda x, y: (x + y) * 2.0, shapeless=True)
+        out = cfun(mx.ones((4, 8)), mx.ones((1, 8)))
+        mx.eval(out)
+        self.assertEqual(out.shape, (4, 8))
+
+        out_empty = cfun(mx.ones((0, 8)), mx.ones((1, 8)))
+        mx.eval(out_empty)
+        self.assertEqual(out_empty.shape, (0, 8))
+
+        with self.assertRaises(ValueError):
+            cfun(mx.ones((2, 8)), mx.ones((5, 8)))
+        with self.assertRaises(ValueError):
+            cfun(mx.ones((0, 8)), mx.ones((2, 8)))
+
     def test_shapeless_compile_reduce_after_gather(self):
         # Reductions over dimensions that happen to have size 1 at trace time
         # used to be elided from the graph, so replays with larger dynamic
@@ -1562,7 +1730,7 @@ class TestCompile(mlx_tests.MLXTestCase):
         def transform_vector(t):
             return Vector([t[0] + 10, t[1] * 10])
 
-        x = State(mx.array(1), mx.array(2))
+        _x = State(mx.array(1), mx.array(2))
 
         compiled_transform = mx.compile(transform)
         compiled_transform_tuple = mx.compile(transform_tuple)
@@ -1685,7 +1853,9 @@ class TestCompile(mlx_tests.MLXTestCase):
 
     def test_compile_abs_unsigned(self):
         # abs has to compile for the wider unsigned types too
-        fun = lambda x: mx.abs(x) + 1
+        def fun(x):
+            return mx.abs(x) + 1
+
         for dtype in [mx.uint8, mx.uint16, mx.uint32, mx.uint64]:
             x = mx.array([1, 2, 3], dtype)
             self.assertTrue(mx.array_equal(mx.compile(fun)(x), fun(x)))
@@ -1913,6 +2083,92 @@ class TestCompile(mlx_tests.MLXTestCase):
         a, b = mx.compile(fun)(mx.array([1, 2, 3]))
         self.assertTrue(mx.array_equal(a, mx.array([2.0, 4.0, 6.0])))
         self.assertTrue(mx.array_equal(b, mx.array([1.0, 2.0, 3.0])))
+
+    def test_compile_fuse_siblings(self):
+        # Graphs where sibling groups merge, and graphs where they must not.
+        # tests/compile_tests.cpp checks which kernels are made.
+        def shared_input(x, y, w):
+            return mx.exp(x) + y, mx.sin(x) * y, mx.cos(x) - y
+
+        def shared_producer(x, y, w):
+            out, (dx,) = mx.vjp(lambda x: x * mx.sigmoid(x), [x], [y])
+            return out[0], dx
+
+        def with_a_path(x, y, w):
+            return x + mx.cumsum(mx.tanh(x), axis=-1)
+
+        def two_levels(x, y, w):
+            s = mx.sigmoid(x)
+            return mx.exp(s * y) @ w, mx.log(s * y + 1)
+
+        def norm_with_rstd(x, y, w):
+            r = mx.rsqrt(mx.mean(x * x, axis=-1, keepdims=True) + 1e-5)
+            return x * r, r
+
+        def many_siblings(x, y, w):
+            return [mx.sin(x + i) for i in range(30)]
+
+        def crossing_siblings(x, y, w):
+            # Each pair can merge, but not both: the two kernels would read the
+            # outputs of each other
+            a, b = mx.exp(x), mx.exp(y)
+            p, m = mx.sin(y), mx.cos(x)
+            return a, b, a * p, b * m, mx.cumsum(p, axis=-1), mx.cumsum(m, axis=-1)
+
+        x = mx.random.uniform(shape=(4, 8))
+        y = mx.random.uniform(shape=(4, 8))
+        w = 0.1 * mx.random.normal((8, 8))
+        funs = [
+            shared_input,
+            shared_producer,
+            with_a_path,
+            two_levels,
+            norm_with_rstd,
+            many_siblings,
+            crossing_siblings,
+        ]
+        for fun in funs:
+            for distance in [0, 100]:
+                with self.subTest(fun=fun.__name__, distance=distance):
+                    with mx.config.scoped_update(MLX_MAX_FUSE_DISTANCE=distance):
+                        out = mx.compile(lambda *args: fun(*args))(x, y, w)
+                    out = out if isinstance(out, (list, tuple)) else [out]
+                    expected = fun(x, y, w)
+                    expected = (
+                        expected if isinstance(expected, (list, tuple)) else [expected]
+                    )
+                    for a, b in zip(out, expected):
+                        self.assertTrue(mx.allclose(a, b, atol=1e-5))
+
+    def test_compile_fuse_siblings_shapeless(self):
+        # Merged siblings give correct outputs when the input shape changes
+        def fun(x, y):
+            return mx.exp(x) + y, mx.sin(x) * y
+
+        cfun = mx.compile(fun, shapeless=True)
+        for shape in [(4,), (3, 5)]:
+            x = mx.random.uniform(shape=shape)
+            y = mx.random.uniform(shape=shape)
+            for a, b in zip(cfun(x, y), fun(x, y)):
+                self.assertEqual(a.shape, shape)
+                self.assertTrue(mx.allclose(a, b))
+
+    def test_compile_fuse_siblings_grad(self):
+        # Gradients through merged siblings: the backward of a gated MLP has a
+        # group for each branch
+        def loss(wg, wu, x):
+            g = x @ wg
+            return (g * mx.sigmoid(g) * (x @ wu)).sum()
+
+        wg = mx.random.normal((8, 16))
+        wu = mx.random.normal((8, 16))
+        x = mx.random.normal((4, 8))
+        mx.eval(wg, wu, x)
+        grad_fn = mx.grad(loss, argnums=(0, 1))
+        expected = grad_fn(wg, wu, x)
+        out = mx.compile(grad_fn)(wg, wu, x)
+        for a, b in zip(out, expected):
+            self.assertTrue(mx.allclose(a, b, atol=1e-5))
 
 
 if __name__ == "__main__":

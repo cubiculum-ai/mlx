@@ -4,9 +4,11 @@ Environment Variables
 =====================
 
 MLX uses environment variables to configure compilation, numerical precision,
-backend behavior, and distributed execution. Set them before starting the
-process. Many variables are read when the corresponding subsystem is first
-initialized and changing them later may have no effect.
+backend behavior, and distributed execution. They must be set before invoking
+any MLX API, and can not be changed later.
+
+For dynamically changing the configurations in the middle of program, use the
+:func:`mlx.core.config.update` API.
 
 Boolean variables use ``0`` to disable and a nonzero integer to enable unless
 otherwise noted.
@@ -25,6 +27,12 @@ General
    Allow reduced-precision ``float32`` matrix-multiplication family operations
    on supported hardware. The default is ``1``. Set it to ``0`` to keep these
    operations in full ``float32`` precision. See :doc:`precision`.
+
+.. envvar:: MLX_ENABLE_INT8_QMM
+
+   Allow :func:`mlx.core.quantized_matmul` to quantize the input to 8-bit
+   integers on supported hardware. The default is ``1``. Set it to ``0`` to
+   keep the input precision. See :doc:`precision`.
 
 Distributed
 -----------
@@ -47,6 +55,16 @@ sets them.
 
    Enable verbose logging for the Ring backend. This variable is enabled by
    its presence.
+
+.. envvar:: MLX_RING_SOURCE_IPS
+
+   A comma-separated list of local IP addresses, without spaces, that the Ring
+   backend binds its outgoing connections to. The ``i``-th address is used for
+   the connection to the ``i``-th address of the next rank in the host file, so
+   the list must have one entry per address of the next rank. The operating
+   system still selects the port. When unset, the operating system also selects
+   the source address. Each process usually needs its own value because the
+   addresses belong to the local host.
 
 .. envvar:: MLX_IBV_DEVICES
 
@@ -87,6 +105,16 @@ handled by the CUDA runtime.
 Metal
 -----
 
+.. envvar:: MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS
+
+   Re-request residency for existing wired allocations at this interval in
+   milliseconds. This works around macOS releasing residency while the GPU is
+   idle. The default is ``0`` (disabled); nonpositive values disable renewal.
+   For example, ``1000`` renews once per second. This does not change the wired
+   limit set by :func:`mlx.core.set_wired_limit` or submit GPU work. Renewal
+   continues while the Metal device exists and can keep memory wired during
+   long idle periods. Requires a Metal 3 GPU on macOS 15 or iOS 18 or later.
+
 .. envvar:: MLX_METAL_FAST_SYNCH
 
    Enable the faster Metal CPU/GPU synchronization path. The default is ``0``.
@@ -98,6 +126,12 @@ Metal
    ``1``. Set it to ``0`` to throw instead when a kernel needs a library that
    has not been loaded yet. Libraries loaded earlier, including ones loaded by
    name from a ``.metallib``, are still used.
+
+.. envvar:: MLX_CONV_WINOGRAD
+
+   Allow the Winograd algorithm for 3x3 ``conv2d``. The default is ``1``. Set
+   it to ``0`` to use the GEMM convolution for all inputs. See
+   :doc:`precision`.
 
 Advanced tuning
 ---------------
@@ -190,3 +224,12 @@ The MLX-prefixed variables in this section are advanced CUDA backend controls.
 
 MLX also uses ``CUDA_HOME`` or ``CUDA_PATH`` to locate CUDA headers for runtime
 kernel compilation when they cannot be found in the Python environment.
+
+CPU
+---
+
+.. envvar:: MLX_CPU_CACHE_DIR
+
+   Override the directory used to cache runtime-compiled CPU kernels. An unset
+   or empty value uses ``mlx/<version>/cpu/<arch>`` under the system temporary
+   directory, which is the default.

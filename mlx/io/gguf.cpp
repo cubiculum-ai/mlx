@@ -1,13 +1,15 @@
 // Copyright © 2023-2024 Apple Inc.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <limits>
-#include <memory>
 #include <numeric>
 #include <type_traits>
+#include <vector>
 
+#include "mlx/allocator.h"
 #include "mlx/io/gguf.h"
 #include "mlx/io/load.h"
 #include "mlx/ops.h"
@@ -19,35 +21,43 @@ constexpr int gguf_array_header_size = 12;
 
 namespace {
 
-// GGUF does not align its values. Read them from the file mapping with memcpy,
-// never through a typed pointer.
 template <typename T>
-inline T read_unaligned(const uint8_t* p) {
-  static_assert(std::is_trivially_copyable_v<T>);
-  T v;
-  std::memcpy(&v, p, sizeof(T));
-  return v;
+  requires std::is_trivially_copyable_v<T>
+T load_unaligned(const void* src) {
+  T value;
+  std::memcpy(&value, src, sizeof(T));
+  return value;
 }
 
-// The header of an array value: the element type, then the element count.
-struct GGUFArrayHeader {
-  uint32_t type;
-  uint64_t len;
-};
-
-inline GGUFArrayHeader read_array_header(const uint8_t* p) {
-  return {
-      read_unaligned<uint32_t>(p),
-      read_unaligned<uint64_t>(p + sizeof(uint32_t))};
+template <typename T>
+  requires std::is_trivially_copyable_v<T>
+void store_unaligned(void* dst, const T& value) {
+  std::memcpy(dst, &value, sizeof(T));
 }
 
-// Copies `size` elements from the file mapping to a new array. The array
-// constructor reads through a T*, so it gets an aligned copy.
-template <typename T>
-array array_from_gguf(const uint8_t* src, int size, Dtype dtype) {
-  std::unique_ptr<T[]> elements(new T[size]);
-  std::memcpy(elements.get(), src, size * sizeof(T));
-  return array(elements.get(), {size}, dtype);
+template <typename From, typename To = From>
+  requires std::is_trivially_copyable_v<From> &&
+    std::is_trivially_copyable_v<To>
+array load_unaligned_array(const char* data, int size, Dtype dtype) {
+  auto storage = allocator::malloc(sizeof(To) * size);
+  auto* out = static_cast<To*>(storage.buffer().raw_ptr());
+  if constexpr (std::is_same_v<From, To>) {
+    if (size > 0) {
+      std::memcpy(out, data, sizeof(To) * size);
+    }
+  } else {
+    std::generate_n(out, size, [src = data]() mutable {
+      auto value = load_unaligned<From>(src);
+      src += sizeof(From);
+      return static_cast<To>(value);
+    });
+  }
+  return array(std::move(storage), {size}, dtype);
+}
+
+void store_array_header(char* dst, uint32_t type, uint64_t len) {
+  store_unaligned(dst, type);
+  store_unaligned(dst + sizeof(type), len);
 }
 
 } // namespace
@@ -114,7 +124,9 @@ Shape get_shape(const gguf_tensor& tensor) {
   return shape;
 }
 
-std::tuple<allocator::Data, Dtype> extract_tensor_data(gguf_tensor* tensor) {
+std::tuple<allocator::Data, Dtype> extract_tensor_data(
+    gguf_tensor* tensor,
+    Stream s) {
   if (tensor == nullptr) {
     throw std::invalid_argument(
         "[extract_tensor_data] Input tensor pointer is null.");
@@ -130,6 +142,7 @@ std::tuple<allocator::Data, Dtype> extract_tensor_data(gguf_tensor* tensor) {
         out.buffer().raw_ptr(),
         tensor->weights_data,
         tensor->num_weights * equivalent_dtype.value().size());
+    allocator::move_to_device_memory(out.buffer(), s);
     return {std::move(out), equivalent_dtype.value()};
   }
   // Otherwise, we convert to float16.
@@ -146,6 +159,7 @@ std::tuple<allocator::Data, Dtype> extract_tensor_data(gguf_tensor* tensor) {
   auto out = allocator::malloc(new_size);
   memcpy(out.buffer().raw_ptr(), data, new_size);
   free(data);
+  allocator::move_to_device_memory(out.buffer(), s);
   return {std::move(out), float16};
 }
 
@@ -154,108 +168,107 @@ inline size_t gguf_value_type_size(uint32_t type);
 void set_mx_value_from_gguf(
     gguf_ctx* ctx,
     uint32_t type,
-    const uint8_t* val,
+    gguf_value* val,
     GGUFMetaData& value) {
+  const auto* p = reinterpret_cast<const char*>(val);
   switch (type) {
     case GGUF_VALUE_TYPE_UINT8:
-      value = array(read_unaligned<uint8_t>(val), uint8);
+      value = array(load_unaligned<uint8_t>(p), uint8);
       break;
     case GGUF_VALUE_TYPE_INT8:
-      value = array(read_unaligned<int8_t>(val), int8);
+      value = array(load_unaligned<int8_t>(p), int8);
       break;
     case GGUF_VALUE_TYPE_UINT16:
-      value = array(read_unaligned<uint16_t>(val), uint16);
+      value = array(load_unaligned<uint16_t>(p), uint16);
       break;
     case GGUF_VALUE_TYPE_INT16:
-      value = array(read_unaligned<int16_t>(val), int16);
+      value = array(load_unaligned<int16_t>(p), int16);
       break;
     case GGUF_VALUE_TYPE_UINT32:
-      value = array(read_unaligned<uint32_t>(val), uint32);
+      value = array(load_unaligned<uint32_t>(p), uint32);
       break;
     case GGUF_VALUE_TYPE_INT32:
-      value = array(read_unaligned<int32_t>(val), int32);
+      value = array(load_unaligned<int32_t>(p), int32);
       break;
     case GGUF_VALUE_TYPE_UINT64:
-      value = array(read_unaligned<uint64_t>(val), uint64);
+      value = array(load_unaligned<uint64_t>(p), uint64);
       break;
     case GGUF_VALUE_TYPE_INT64:
-      value = array(read_unaligned<int64_t>(val), int64);
+      value = array(load_unaligned<int64_t>(p), int64);
       break;
     case GGUF_VALUE_TYPE_FLOAT32:
-      value = array(read_unaligned<float>(val), float32);
+      value = array(load_unaligned<float>(p), float32);
       break;
     case GGUF_VALUE_TYPE_BOOL:
-      value = array(read_unaligned<uint8_t>(val), bool_);
+      value = array(load_unaligned<uint8_t>(p) != 0, bool_);
       break;
     case GGUF_VALUE_TYPE_STRING:
-      value = std::string(
-          reinterpret_cast<const char*>(val + sizeof(gguf_string)),
-          read_unaligned<uint64_t>(val));
+      value = std::string(p + sizeof(uint64_t), load_unaligned<uint64_t>(p));
       break;
     case GGUF_VALUE_TYPE_FLOAT64:
-      value = array(read_unaligned<double>(val), float32);
+      value = array(load_unaligned<double>(p), float32);
       break;
     case GGUF_VALUE_TYPE_ARRAY: {
       ctx->off += gguf_array_header_size; // Skip header
-      const uint8_t* data = val + gguf_array_header_size;
-      auto header = read_array_header(val);
-      auto size = static_cast<int>(header.len);
-      if (header.type == GGUF_VALUE_TYPE_ARRAY) {
+      const auto* data = p + gguf_array_header_size;
+      auto array_type = load_unaligned<uint32_t>(p);
+      auto size =
+          static_cast<int>(load_unaligned<uint64_t>(p + sizeof(uint32_t)));
+      if (array_type == GGUF_VALUE_TYPE_ARRAY) {
         throw std::invalid_argument(
             "[load_gguf] Only supports loading 1-layer of nested arrays.");
       }
-      switch (header.type) {
+      switch (array_type) {
         case GGUF_VALUE_TYPE_UINT8:
-          value = array_from_gguf<uint8_t>(data, size, uint8);
+          value = load_unaligned_array<uint8_t>(data, size, uint8);
           break;
         case GGUF_VALUE_TYPE_INT8:
-          value = array_from_gguf<int8_t>(data, size, int8);
+          value = load_unaligned_array<int8_t>(data, size, int8);
           break;
         case GGUF_VALUE_TYPE_UINT16:
-          value = array_from_gguf<uint16_t>(data, size, uint16);
+          value = load_unaligned_array<uint16_t>(data, size, uint16);
           break;
         case GGUF_VALUE_TYPE_INT16:
-          value = array_from_gguf<int16_t>(data, size, int16);
+          value = load_unaligned_array<int16_t>(data, size, int16);
           break;
         case GGUF_VALUE_TYPE_UINT32:
-          value = array_from_gguf<uint32_t>(data, size, uint32);
+          value = load_unaligned_array<uint32_t>(data, size, uint32);
           break;
         case GGUF_VALUE_TYPE_INT32:
-          value = array_from_gguf<int32_t>(data, size, int32);
+          value = load_unaligned_array<int32_t>(data, size, int32);
           break;
         case GGUF_VALUE_TYPE_UINT64:
-          value = array_from_gguf<uint64_t>(data, size, uint64);
+          value = load_unaligned_array<uint64_t>(data, size, uint64);
           break;
         case GGUF_VALUE_TYPE_INT64:
-          value = array_from_gguf<int64_t>(data, size, int64);
+          value = load_unaligned_array<int64_t>(data, size, int64);
           break;
         case GGUF_VALUE_TYPE_FLOAT32:
-          value = array_from_gguf<float>(data, size, float32);
+          value = load_unaligned_array<float>(data, size, float32);
           break;
         case GGUF_VALUE_TYPE_BOOL:
-          value = array_from_gguf<uint8_t>(data, size, bool_);
+          value = load_unaligned_array<uint8_t, bool>(data, size, bool_);
           break;
         case GGUF_VALUE_TYPE_STRING: {
           std::vector<std::string> strs(size);
           for (auto& str : strs) {
-            auto len = read_unaligned<uint64_t>(data);
-            str = std::string(
-                reinterpret_cast<const char*>(data + sizeof(gguf_string)), len);
-            data += (len + sizeof(gguf_string));
-            ctx->off += (len + sizeof(gguf_string));
+            auto len = load_unaligned<uint64_t>(data);
+            str = std::string(data + sizeof(uint64_t), len);
+            data += sizeof(uint64_t) + len;
+            ctx->off += sizeof(uint64_t) + len;
           }
           value = std::move(strs);
           break;
         }
         case GGUF_VALUE_TYPE_FLOAT64:
-          value = array_from_gguf<double>(data, size, float32);
+          value = load_unaligned_array<double, float>(data, size, float32);
           break;
         default:
           throw std::runtime_error(
               "[load_gguf] Multiple levels of nested arrays are not supported.");
       }
       // The strings of a string array moved ctx->off one by one above.
-      ctx->off += gguf_value_type_size(header.type) * size;
+      ctx->off += gguf_value_type_size(array_type) * size;
       break;
     }
     default:
@@ -294,13 +307,14 @@ inline size_t gguf_value_type_size(uint32_t type) {
 void check_metadata_value_in_file(
     const gguf_ctx* ctx,
     uint32_t type,
-    const uint8_t* base) {
+    const gguf_value* val) {
   auto end = ctx->data + ctx->size;
   // Bytes available from a pointer up to the end of the mapping; 0 if the
   // pointer lies outside [ctx->data, end].
   auto avail = [&](const uint8_t* p) -> size_t {
     return (p < ctx->data || p > end) ? 0 : static_cast<size_t>(end - p);
   };
+  auto base = reinterpret_cast<const uint8_t*>(val);
   auto fail = [](const char* what) {
     std::ostringstream msg;
     msg << "[load_gguf] " << what
@@ -317,7 +331,7 @@ void check_metadata_value_in_file(
   }
 
   auto check_string = [&](const uint8_t* p) -> const uint8_t* {
-    uint64_t len = read_unaligned<uint64_t>(p);
+    auto len = load_unaligned<uint64_t>(p);
     if (sizeof(uint64_t) + len > avail(p)) {
       fail("String metadata value extends past the end of the file.");
     }
@@ -337,17 +351,18 @@ void check_metadata_value_in_file(
       fail("Metadata value extends past the end of the file.");
     }
     const uint8_t* elt = base + gguf_array_header_size;
-    auto header = read_array_header(base);
-    size_t elt_size = gguf_value_type_size(header.type);
+    auto array_type = load_unaligned<uint32_t>(base);
+    auto array_len = load_unaligned<uint64_t>(base + sizeof(uint32_t));
+    size_t elt_size = gguf_value_type_size(array_type);
     if (elt_size) {
-      if (header.len > avail(elt) / elt_size) {
+      if (array_len > avail(elt) / elt_size) {
         fail("Array metadata value extends past the end of the file.");
       }
       return;
     }
-    if (header.type == GGUF_VALUE_TYPE_STRING) {
+    if (array_type == GGUF_VALUE_TYPE_STRING) {
       const uint8_t* p = elt;
-      for (uint64_t i = 0; i < header.len; i++) {
+      for (uint64_t i = 0; i < array_len; i++) {
         if (sizeof(uint64_t) > avail(p)) {
           fail("Array metadata value extends past the end of the file.");
         }
@@ -364,11 +379,10 @@ std::unordered_map<std::string, GGUFMetaData> load_metadata(gguf_ctx* ctx) {
   std::unordered_map<std::string, GGUFMetaData> metadata;
   gguf_key key;
   while (gguf_get_key(ctx, &key)) {
-    auto val_bytes = reinterpret_cast<const uint8_t*>(key.val);
-    check_metadata_value_in_file(ctx, key.type, val_bytes);
+    check_metadata_value_in_file(ctx, key.type, key.val);
     std::string key_name = std::string(key.name, key.namelen);
     auto& val = metadata.insert({key_name, GGUFMetaData{}}).first->second;
-    set_mx_value_from_gguf(ctx, key.type, val_bytes, val);
+    set_mx_value_from_gguf(ctx, key.type, key.val, val);
   }
   return metadata;
 }
@@ -385,7 +399,7 @@ void check_tensor_in_file(const gguf_ctx* ctx, const gguf_tensor& tensor) {
   }
 }
 
-std::unordered_map<std::string, array> load_arrays(gguf_ctx* ctx) {
+std::unordered_map<std::string, array> load_arrays(gguf_ctx* ctx, Stream s) {
   std::unordered_map<std::string, array> array_map;
   gguf_tensor tensor;
 
@@ -402,10 +416,10 @@ std::unordered_map<std::string, array> load_arrays(gguf_ctx* ctx) {
     check_tensor_in_file(ctx, tensor);
     if (tensor.type == GGUF_TYPE_Q4_0 || tensor.type == GGUF_TYPE_Q4_1 ||
         tensor.type == GGUF_TYPE_Q8_0) {
-      gguf_load_quantized(array_map, tensor);
+      gguf_load_quantized(array_map, tensor, s);
     } else {
       std::string name(tensor.name, tensor.namelen);
-      auto [data, dtype] = extract_tensor_data(&tensor);
+      auto [data, dtype] = extract_tensor_data(&tensor, s);
       array loaded_array = array(std::move(data), get_shape(tensor), dtype);
       check_insert(array_map.insert({name, loaded_array}));
     }
@@ -429,7 +443,7 @@ GGUFLoad load_gguf(const std::string& file, StreamOrDevice s) {
     throw std::runtime_error("[load_gguf] gguf_init failed");
   }
   auto metadata = load_metadata(ctx.get());
-  auto arrays = load_arrays(ctx.get());
+  auto arrays = load_arrays(ctx.get(), to_stream(s));
   return {arrays, metadata};
 }
 
@@ -441,9 +455,7 @@ void append_kv_array(
   if (val.ndim() == 1) {
     size_t gguf_size = val.nbytes() + gguf_array_header_size;
     std::vector<char> val_vec(gguf_size);
-    gguf_value* gguf_val = reinterpret_cast<gguf_value*>(val_vec.data());
-    gguf_val->array.type = gguf_type;
-    gguf_val->array.len = val.size();
+    store_array_header(val_vec.data(), gguf_type, val.size());
     memcpy(
         val_vec.data() + gguf_array_header_size,
         val.data<char>(),
@@ -478,11 +490,9 @@ void write_gguf(
     throw std::runtime_error("[save_gguf] gguf_create failed");
   }
 
-  // `dst` can be misaligned: the strings of an array follow each other.
   auto string_to_gguf = [](char* dst, const std::string& src) {
-    uint64_t len = src.length();
-    memcpy(dst, &len, sizeof(len));
-    memcpy(dst + sizeof(len), src.c_str(), src.length());
+    store_unaligned(dst, static_cast<uint64_t>(src.length()));
+    memcpy(dst + sizeof(uint64_t), src.data(), src.length());
   };
 
   // Save any meta data
@@ -507,9 +517,8 @@ void write_gguf(
           });
       mem_size += str_vec.size() * sizeof(gguf_string) + gguf_array_header_size;
       std::vector<char> val_vec(mem_size);
-      gguf_value* val = reinterpret_cast<gguf_value*>(val_vec.data());
-      val->array.type = GGUF_VALUE_TYPE_STRING;
-      val->array.len = str_vec.size();
+      store_array_header(
+          val_vec.data(), GGUF_VALUE_TYPE_STRING, str_vec.size());
       auto str_ptr = val_vec.data() + gguf_array_header_size;
       for (auto& str : str_vec) {
         string_to_gguf(str_ptr, str);
@@ -520,7 +529,7 @@ void write_gguf(
           key.c_str(),
           key.length(),
           GGUF_VALUE_TYPE_ARRAY,
-          static_cast<void*>(val),
+          val_vec.data(),
           mem_size);
     } else if (auto pv = std::get_if<array>(&value); pv) {
       array v = *pv;

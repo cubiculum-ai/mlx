@@ -260,6 +260,36 @@ Simd<T, N> divide(Simd<T, N> a, Simd<T, N> b) {
   }
 }
 
+// Signed types round the quotient towards minus infinity.
+template <typename T, int N>
+Simd<T, N> floor_divide(Simd<T, N> a, Simd<T, N> b) {
+  if constexpr (std::is_integral_v<T>) {
+    // Swap zero divisors (and min / -1) for 1 before dividing.
+    auto zero = b == Simd<T, N>(0);
+    if constexpr (is_signed_v<T>) {
+      auto min_div = (a == Simd<T, N>(std::numeric_limits<T>::min())) &&
+          (b == Simd<T, N>(-1));
+      auto bad = zero || min_div;
+      auto safe_b = select(bad, Simd<T, N>(1), b);
+      auto q = a / safe_b;
+      auto rem = a - safe_b * q;
+      auto mask = !bad && (rem != Simd<T, N>(0)) &&
+          ((a < Simd<T, N>(0)) != (b < Simd<T, N>(0)));
+      q = select(mask, q - Simd<T, N>(1), q);
+      auto zero_q = select(a < Simd<T, N>(0), Simd<T, N>(-1), Simd<T, N>(0));
+      q = select(min_div, a, select(zero, zero_q, q));
+      return q;
+    } else {
+      auto q = a / select(zero, Simd<T, N>(1), b);
+      return select(zero, Simd<T, N>(0), q);
+    }
+  } else if constexpr (is_complex<T>) {
+    return a / b;
+  } else {
+    return floor(divide(a, b));
+  }
+}
+
 template <typename T, int N>
 Simd<T, N> remainder(Simd<T, N> a, Simd<T, N> b) {
   Simd<T, N> r;
