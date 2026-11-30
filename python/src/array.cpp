@@ -1,9 +1,4 @@
 // Copyright © 2023-2024 Apple Inc.
-#include <cstdint>
-#include <cstring>
-#include <sstream>
-#include <tuple>
-
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/complex.h>
 #include <nanobind/stl/optional.h>
@@ -12,6 +7,11 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/typing.h>
+
+#include <cstdint>
+#include <cstring>
+#include <sstream>
+#include <tuple>
 
 #include "mlx/backend/metal/metal.h"
 #include "mlx/utils.h"
@@ -129,9 +129,10 @@ void init_array(nb::module_& m) {
             return nb::isinstance<mx::Dtype>(other) &&
                 t == nb::cast<mx::Dtype>(other);
           })
-      .def("__hash__", [](const mx::Dtype& t) {
-        return static_cast<int64_t>(t.val());
-      });
+      .def(
+          "__hash__",
+          [](const mx::Dtype& t) { return static_cast<int64_t>(t.val()); })
+      .freeze();
 
   m.attr("bool_") = nb::cast(mx::bool_);
   m.attr("uint8") = nb::cast(mx::uint8);
@@ -234,13 +235,16 @@ void init_array(nb::module_& m) {
           &mx::finfo::smallest_normal,
           R"pbdoc(The smallest positive normal number.)pbdoc")
       .def_ro("dtype", &mx::finfo::dtype, R"pbdoc(The :obj:`Dtype`.)pbdoc")
-      .def("__repr__", [](const mx::finfo& f) {
-        std::ostringstream os;
-        os << "finfo("
-           << "min=" << f.min << ", max=" << f.max << ", dtype=" << f.dtype
-           << ")";
-        return os.str();
-      });
+      .def(
+          "__repr__",
+          [](const mx::finfo& f) {
+            std::ostringstream os;
+            os << "finfo("
+               << "min=" << f.min << ", max=" << f.max << ", dtype=" << f.dtype
+               << ")";
+            return os.str();
+          })
+      .freeze();
 
   nb::class_<mx::iinfo>(
       m,
@@ -267,13 +271,16 @@ void init_array(nb::module_& m) {
           &mx::iinfo::max,
           R"pbdoc(The largest representable number.)pbdoc")
       .def_ro("dtype", &mx::iinfo::dtype, R"pbdoc(The :obj:`Dtype`.)pbdoc")
-      .def("__repr__", [](const mx::iinfo& i) {
-        std::ostringstream os;
-        os << "iinfo("
-           << "min=" << i.min << ", max=" << i.max << ", dtype=" << i.dtype
-           << ")";
-        return os.str();
-      });
+      .def(
+          "__repr__",
+          [](const mx::iinfo& i) {
+            std::ostringstream os;
+            os << "iinfo("
+               << "min=" << i.min << ", max=" << i.max << ", dtype=" << i.dtype
+               << ")";
+            return os.str();
+          })
+      .freeze();
 
   nb::class_<ArrayAt>(
       m,
@@ -288,7 +295,8 @@ void init_array(nb::module_& m) {
       .def("multiply", &ArrayAt::multiply, "value"_a)
       .def("divide", &ArrayAt::divide, "value"_a)
       .def("maximum", &ArrayAt::maximum, "value"_a)
-      .def("minimum", &ArrayAt::minimum, "value"_a);
+      .def("minimum", &ArrayAt::minimum, "value"_a)
+      .freeze();
 
   nb::class_<ArrayLike>(
       m,
@@ -297,7 +305,8 @@ void init_array(nb::module_& m) {
         Any Python object which has an ``__mlx__array__`` method that
         returns an :obj:`array`.
       )pbdoc")
-      .def(nb::init_implicit<nb::object>());
+      .def(nb::init_implicit<nb::object>())
+      .freeze();
 
   nb::class_<ArrayPythonIterator>(
       m,
@@ -306,7 +315,8 @@ void init_array(nb::module_& m) {
       A helper object to iterate over the 1st dimension of an array.
       )pbdoc")
       .def("__next__", &ArrayPythonIterator::next)
-      .def("__iter__", [](const ArrayPythonIterator& it) { return it; });
+      .def("__iter__", [](const ArrayPythonIterator& it) { return it; })
+      .freeze();
 
   // Install buffer protocol functions
   PyType_Slot array_slots[] = {
@@ -820,6 +830,7 @@ void init_array(nb::module_& m) {
           },
           "other"_a)
       .def("__neg__", [](const mx::array& a) { return -a; })
+      .def("__pos__", [](const mx::array& a) { return mx::copy(a); })
       .def("__bool__", [](mx::array& a) { return nb::bool_(to_scalar(a)); })
       .def(
           "__repr__",
@@ -1600,5 +1611,6 @@ void init_array(nb::module_& m) {
           "dtype"_a,
           nb::kw_only(),
           "stream"_a = nb::none(),
-          "See :func:`view`.");
+          "See :func:`view`.")
+      .freeze();
 }

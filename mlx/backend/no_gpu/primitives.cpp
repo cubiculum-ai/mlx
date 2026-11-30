@@ -1,4 +1,4 @@
-// Copyright © 2023-2024 Apple Inc.
+// Copyright © 2023-2026 Apple Inc.
 
 #include "mlx/primitives.h"
 #include "mlx/distributed/primitives.h"
@@ -30,6 +30,8 @@ bool fast::ScaledDotProductAttention::use_fallback(
     bool has_mask,
     bool has_arr_mask,
     bool do_causal,
+    bool has_sinks,
+    int window_size,
     bool is_training,
     bool output_logsumexp,
     bool force_fused,
@@ -66,11 +68,20 @@ bool fast::ScaledDotProductAttention::supports_bool_mask() {
 }
 
 bool fast::GatedDeltaUpdate::use_fallback(
-    const int Hk,
-    const int Dk,
-    const int Hv,
-    const int Dv,
-    const bool has_mask,
+    int Hk,
+    int Dk,
+    int Hv,
+    int Dv,
+    bool has_mask,
+    Stream s) {
+  return true;
+}
+
+bool fast::GatedDeltaUpdateVJP::use_fallback(
+    int Hk,
+    int Dk,
+    int Hv,
+    int Dv,
     Stream s) {
   return true;
 }
@@ -122,6 +133,7 @@ NO_GPU(Expm1)
 NO_GPU(FFT)
 NO_GPU(Flatten)
 NO_GPU(Floor)
+NO_GPU(FloorDivide)
 NO_GPU(Full)
 NO_GPU(Gather)
 NO_GPU(GatherAxis)
@@ -130,6 +142,7 @@ NO_GPU(GatherQMM)
 NO_GPU(GatherQQMM)
 NO_GPU(Greater)
 NO_GPU(GreaterEqual)
+NO_GPU(GroupedMM)
 NO_GPU(Hadamard)
 NO_GPU(Imag)
 NO_GPU(Less)
@@ -168,6 +181,7 @@ NO_GPU(Select)
 NO_GPU(SegmentedMM)
 NO_GPU(Sigmoid)
 NO_GPU(Sign)
+NO_GPU(SignBit)
 NO_GPU(Sin)
 NO_GPU(Sinh)
 NO_GPU(Slice)
@@ -227,6 +241,7 @@ NO_GPU_MULTI(RoPE)
 NO_GPU_MULTI(ScaledDotProductAttention)
 NO_GPU_MULTI(ScaledDotProductAttentionVJP)
 NO_GPU_MULTI(GatedDeltaUpdate)
+NO_GPU_MULTI(GatedDeltaUpdateVJP)
 NO_GPU_MULTI(ConvertFP8)
 NO_GPU_MULTI(Quantize)
 NO_GPU_MULTI(CustomKernel)

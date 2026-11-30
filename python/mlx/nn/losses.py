@@ -95,6 +95,7 @@ def cross_entropy(
             f"Targets shape {targets.shape} does not match logits shape {logits.shape}."
         )
 
+    # TODO: also fix softmax collapse in use_fast path (i.e. metal, cuda)
     use_fast = (
         mx.default_device() == mx.gpu
         and not targets_as_probs
@@ -107,25 +108,42 @@ def cross_entropy(
     if use_fast:
         loss = mx.fast.cross_entropy(logits, targets).astype(logits.dtype)
     else:
-        logits = logits - mx.stop_gradient(mx.max(logits, axis=axis, keepdims=True))
+        max_idx = mx.stop_gradient(mx.argmax(logits, axis=axis, keepdims=True))
+        max_logit = mx.take_along_axis(
+            logits, max_idx, axis=axis
+        )  # avoide redundant reduce
+        index_shape = [1] * logits.ndim
+        index_shape[axis] = logits.shape[axis]
+        indices = mx.arange(logits.shape[axis]).reshape(index_shape)
+        is_max = indices == max_idx
 
+        # shifted logits and exact 0.0 at argmax
+        logits = mx.where(is_max, 0.0, logits - max_logit)
+
+        # Softmax collapse fix ref https://arxiv.org/abs/2610.31642
         if targets_as_probs:
+            # Apply log-softmax style fix for softmax collapse
+            # TODO: verify softmax cancellation bug
+            # (this requires target logits instead of target probabilities)
             score = mx.sum(logits * targets, axis=axis)
+
+            non_max_exps = mx.where(is_max, 0.0, mx.exp(logits))
+
+            loss = mx.log1p(mx.sum(non_max_exps, axis=axis)) - score
         else:
+            # Apply fix for softmax collapse
             score = mx.take_along_axis(
                 logits, mx.expand_dims(targets, axis), axis
             ).squeeze(axis)
 
-        logsumexp_logits = mx.logsumexp(logits, axis=axis)
+            target_idx = mx.expand_dims(targets, axis)
+            non_target_logits = mx.where(indices == target_idx, -float("inf"), logits)
+            other_logsumexp = mx.logsumexp(non_target_logits, axis=axis)
+
+            loss = mx.logaddexp(other_logsumexp - score, 0.0)  # softplus
+
         if label_smoothing > 0:
-            adjusted_score = (1 - label_smoothing) * score
-
-            mean_logits = logits.mean(axis=axis)
-            smoothed_loss = -mean_logits * label_smoothing
-
-            loss = logsumexp_logits - adjusted_score + smoothed_loss
-        else:
-            loss = logsumexp_logits - score
+            loss = loss + label_smoothing * (score - logits.mean(axis=axis))
 
     # Apply weights if provided
     if weights is not None:
@@ -178,7 +196,9 @@ def binary_cross_entropy(
 
         >>> probs = mx.array([0.1, 0.1, 0.4, 0.4])
         >>> targets = mx.array([0, 0, 1, 1])
-        >>> loss = nn.losses.binary_cross_entropy(probs, targets, with_logits=False, reduction="mean")
+        >>> loss = nn.losses.binary_cross_entropy(
+        ...     probs, targets, with_logits=False, reduction="mean",
+        ... )
         >>> loss
         array(0.510826, dtype=float32)
     """
@@ -304,8 +324,8 @@ def gaussian_nll_loss(
         inputs (array): The predicted expectation of the Gaussian distribution.
         targets (array): The target values (samples from the Gaussian distribution).
         vars (array): The predicted variance of the Gaussian distribution.
-        full (bool, optional): Whether to include the constant term in the loss calculation.
-            Default: ``False``.
+        full (bool, optional): Whether to include the constant term in the loss
+            calculation. Default: ``False``.
         eps (float, optional): Small positive constant for numerical stability.
             Default: ``1e-6``.
         reduction (str, optional): Specifies the reduction to apply to the output:
@@ -439,9 +459,9 @@ def triplet_loss(
           ``'none'`` | ``'mean'`` | ``'sum'``. Default: ``'none'``.
 
     Returns:
-        array: Computed triplet loss. If reduction is ``"none"``, returns a tensor with the
-          same shape as the inputs but with the ``axis`` dimension removed; if reduction
-          is ``"mean"`` or ``"sum"``, returns a scalar tensor.
+        array: Computed triplet loss. If reduction is ``"none"``, returns a tensor with
+          the same shape as the inputs but with the ``axis`` dimension removed;
+          if reduction is ``"mean"`` or ``"sum"``, returns a scalar tensor.
     """
     pos_dist = mx.power(
         mx.power(mx.abs(anchors - positives), p).sum(axis) + eps, 1.0 / p
@@ -498,8 +518,8 @@ def huber_loss(
     Args:
         inputs (array): The predicted values.
         targets (array): The target values.
-        delta (float, optional): The threshold at which to change between L1 and L2 loss.
-          Default: ``1.0``.
+        delta (float, optional): The threshold at which to change between L1 and L2
+          loss. Default: ``1.0``.
         reduction (str, optional): Specifies the reduction to apply to the output:
           ``'none'`` | ``'mean'`` | ``'sum'``. Default: ``'none'``.
 
@@ -590,22 +610,22 @@ def margin_ranking_loss(
     reduction: Reduction = "none",
 ) -> mx.array:
     r"""
-    Calculate the margin ranking loss that loss given inputs :math:`x_1`, :math:`x_2` and a label
-    :math:`y` (containing 1 or -1).
+    Calculate the margin ranking loss that loss given inputs :math:`x_1`, :math:`x_2`
+    and a label :math:`y` (containing 1 or -1).
 
     The loss is given by:
 
     .. math::
         \text{loss} = \max (0, -y * (x_1 - x_2) + \text{margin})
 
-    Where :math:`y` represents ``targets``, :math:`x_1` represents ``inputs1`` and :math:`x_2`
-    represents ``inputs2``.
+    Where :math:`y` represents ``targets``, :math:`x_1` represents ``inputs1`` and
+    :math:`x_2` represents ``inputs2``.
 
     Args:
         inputs1 (array): Scores for the first input.
         inputs2 (array): Scores for the second input.
-        targets (array): Labels indicating whether samples in ``inputs1`` should be ranked higher
-            than samples in ``inputs2``. Values should be 1 or -1.
+        targets (array): Labels indicating whether samples in ``inputs1`` should be
+            ranked higher than samples in ``inputs2``. Values should be 1 or -1.
         margin (float, optional): The margin by which the scores should be separated.
             Default: ``0.0``.
         reduction (str, optional): Specifies the reduction to apply to the output:

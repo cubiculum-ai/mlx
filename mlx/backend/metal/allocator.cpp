@@ -43,6 +43,8 @@ bool can_reuse_alien_buffer(void* ptr) {
   return buf->storageMode() != MTL::StorageModePrivate;
 }
 
+void move_to_device_memory(Buffer, StreamOrDevice) {}
+
 } // namespace allocator
 
 namespace metal {
@@ -314,7 +316,6 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
     return Buffer{nullptr};
   }
   std::unique_lock lk(mutex_);
-  residency_sets_.insert(buf);
   assert(
       buf->length() <= std::numeric_limits<size_t>::max() -
           active_memory_.load(std::memory_order_relaxed));

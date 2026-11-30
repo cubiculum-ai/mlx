@@ -2181,9 +2181,10 @@ TEST_CASE("test arithmetic binary ops") {
   // Integer division by zero gives quotient 0 and remainder a.
   if (default_device() == Device::cpu) {
     for (auto dt : {int8, int16, int32, int64, uint8, uint16, uint32, uint64}) {
-      auto num = astype(array({7, 0, 5}, {3}), dt);
-      auto den = zeros({3}, dt);
-      CHECK(array_equal(floor_divide(num, den), zeros({3}, dt)).item<bool>());
+      auto num = astype(array({7, 0, 5, -7}, {4}), dt);
+      auto den = zeros({4}, dt);
+      auto q = floor_divide(num, den);
+      CHECK(array_equal(q, zeros({4}, dt)).item<bool>());
       CHECK(array_equal(remainder(num, den), num).item<bool>());
     }
   }
@@ -4953,6 +4954,25 @@ TEST_CASE("inner") {
   z = inner(eye(2), array(7.));
   expected = array({7., 0., 0., 7.}, {2, 2});
   CHECK(array_equal(z, expected).item<bool>());
+}
+
+TEST_CASE("test floor divide") {
+  // Signed integers round the quotient towards minus infinity.
+  auto x = array({4, 5, -1, -6});
+  auto y = array({-2, 3, 2, -3});
+  CHECK(array_equal(floor_divide(x, y), array({-2, 1, -1, 2})).item<bool>());
+
+  // Unsigned integers use the plain quotient.
+  auto ux = astype(array({7, 0, 5}, {3}), uint32);
+  auto uy = astype(array({2, 2, 3}, {3}), uint32);
+  auto expected = astype(array({3, 0, 1}, {3}), uint32);
+  CHECK(array_equal(floor_divide(ux, uy), expected).item<bool>());
+
+  // The dtype is kept and the result is one primitive.
+  auto out = floor_divide(astype(x, int8), astype(array(3), int8));
+  CHECK_EQ(out.dtype(), int8);
+  CHECK_EQ(std::string(out.primitive().name()), "FloorDivide");
+  CHECK(out.siblings().empty());
 }
 
 TEST_CASE("test divmod") {
@@ -7759,9 +7779,9 @@ TEST_CASE("test sdpa with strided sinks") {
     auto sc = contiguous(sink, false, cpu);
     CHECK(array_equal(
               fast::scaled_dot_product_attention(
-                  q, k, v, 0.0625f, "", std::nullopt, sink, false, cpu),
+                  q, k, v, 0.0625f, -1, "", std::nullopt, sink, false, cpu),
               fast::scaled_dot_product_attention(
-                  q, k, v, 0.0625f, "", std::nullopt, sc, false, cpu),
+                  q, k, v, 0.0625f, -1, "", std::nullopt, sc, false, cpu),
               cpu)
               .item<bool>());
   }
@@ -7828,7 +7848,7 @@ TEST_CASE("test sdpa with keys and values of different lengths") {
   auto v = zeros({1, 4, 12, 16}, float32, cpu);
   CHECK_THROWS_AS(
       fast::scaled_dot_product_attention(
-          q, k, v, 0.0625f, "", std::nullopt, std::nullopt, false, cpu),
+          q, k, v, 0.0625f, -1, "", std::nullopt, std::nullopt, false, cpu),
       std::invalid_argument);
 }
 
@@ -8172,6 +8192,13 @@ TEST_CASE("test ops and their gradients keep the caller's stream") {
               return std::vector<array>{where(cond, in[0], in[1], s)};
             },
             {a, y}),
+        s);
+    check_all(
+        jvp_of(
+            [&](const std::vector<array>& in) {
+              return std::vector<array>{logcumsumexp(in[0], 1, false, true, s)};
+            },
+            {a}),
         s);
     check_all(
         jvp_of(

@@ -390,6 +390,14 @@ void steel_matmul_regular_axpby(
 
   char devc = d.get_architecture().back();
   GEMM_TPARAM_MACRO(devc)
+  // Few rows: a 32x32 tile holds all rows and gives more threadgroups.
+  if (M <= 32 && static_cast<int64_t>(batch_size_out) * K * N >= (1 << 18)) {
+    bm = 32;
+    bn = 32;
+    bk = 16;
+    wm = 2;
+    wn = 2;
+  }
 
   // Prepare kernel name
   std::ostringstream kname;
@@ -1038,9 +1046,10 @@ void steel_matmul_axpby(
         /* float beta = */ beta);
   }
 
-  // Case 2: Few output columns, rows stay in registers and B is read once
-  if (use_nax && batch_size_out == 1 && !transpose_a && N <= 64 &&
-      out.dtype() != float32 && (transpose_b || int64_t(K) * ldb <= INT_MAX)) {
+  // Case 2: Few output rows or columns, small tiles with A in registers
+  if (use_nax && batch_size_out == 1 && !transpose_a &&
+      (N <= 64 || (M <= 64 && transpose_b)) && out.dtype() != float32 &&
+      (transpose_b || int64_t(K) * ldb <= INT_MAX)) {
     int sn = M < 2048 ? 1 : 2, ks = 4 / sn;
     std::ostringstream kname;
     kname << "steel_gemm_thin_nax_n" << (transpose_b ? 't' : 'n') << "_"
@@ -1475,6 +1484,11 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
     return std::nullopt;
   }
 
+  if ((out.dtype() != float16) && (out.dtype() != bfloat16) &&
+      (out.dtype() != float32)) {
+    return std::nullopt;
+  }
+
   auto all_aligned = [](const Strides& strides, int alignment) {
     return std::all_of(
         strides.begin(), strides.end(), [alignment](int64_t stride) {
@@ -1482,21 +1496,22 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
         });
   };
 
-  bool vec4_aligned = mat_offset % 8 == 0 && vec_offset % 8 == 0 &&
-      mat_ld % 4 == 0 && vec_ld % 4 == 0 && all_aligned(mat_batch_stride, 4) &&
+  int vec4_bytes = 4 * out.itemsize();
+  bool vec4_aligned = (mat_offset % vec4_bytes == 0) &&
+      (vec_offset % vec4_bytes == 0) && (mat_ld % 4 == 0) &&
+      (vec_ld % 4 == 0) && all_aligned(mat_batch_stride, 4) &&
       all_aligned(vec_batch_stride, 4);
 
   // Wide amortizes one matrix stream over several vectors; M == 1 has
   // nothing to amortize and stays with gemv.
-  if (M <= 1 || N <= 1 || K % 4 != 0 ||
-      (out.dtype() != float16 && out.dtype() != bfloat16) || !vec4_aligned) {
+  if ((M <= 1) || (N <= 1) || (K % 4 != 0) || !vec4_aligned) {
     return std::nullopt;
   }
 
-  // A register tile holds at most five vectors (wider collapses occupancy);
-  // M balances across passes that each re-stream the matrix, and a fourth
-  // pass no longer pays.
-  int passes = (M + 4) / 5;
+  // A register tile holds at most 5 vectors for half types, and 4 for float32,
+  // wider would collapse occupancy.
+  int tile_cap = (out.dtype() == float32) ? 4 : 5;
+  int passes = ceildiv(M, tile_cap);
   if (passes > 3) {
     return std::nullopt;
   }
@@ -3251,6 +3266,10 @@ void SegmentedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int K = a.shape(-1);
 
   segmented_mm(a, b, segments, out, M, N, K, d, s);
+}
+
+void GroupedMM::eval_gpu(const std::vector<array>&, array&) {
+  throw std::runtime_error("[GroupedMM::eval_gpu] Metal grouped_mm NYI.");
 }
 
 } // namespace mlx::core

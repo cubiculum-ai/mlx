@@ -12,7 +12,6 @@ import mlx_tests
 
 
 class TestExportImport(mlx_tests.MLXTestCase):
-
     @classmethod
     def setUpClass(cls):
         cls.test_dir_fid = tempfile.TemporaryDirectory()
@@ -160,7 +159,7 @@ class TestExportImport(mlx_tests.MLXTestCase):
             return out
 
         x = mx.array([1, 2, 3])
-        y = mx.array([1, 1, 0])
+        _y = mx.array([1, 1, 0])
         z = mx.array([2, 2, 2])
 
         mx.export_function(path, fun, (x,), {"z": z})
@@ -288,6 +287,23 @@ class TestExportImport(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             f2(mx.array(10), mx.array([5, 10, 20]))
 
+    def test_export_unflatten_shapeless(self):
+        path = os.path.join(self.test_dir, "unflatten.mlxfn")
+
+        def fun(x):
+            return mx.unflatten(x, 0, (2, -1))
+
+        mx.export_function(path, fun, mx.arange(8), shapeless=True)
+        imported = mx.import_function(path)
+        for n in (8, 12, 4, 0):
+            x = mx.arange(n)
+            actual = imported(x)[0]
+            expected = fun(x)
+            self.assertEqual(actual.shape, expected.shape)
+            self.assertTrue(mx.array_equal(actual, expected))
+        with self.assertRaises(ValueError):
+            imported(mx.arange(3))
+
     def test_export_scatter_gather(self):
         path = os.path.join(self.test_dir, "fn.mlxfn")
 
@@ -331,6 +347,33 @@ class TestExportImport(mlx_tests.MLXTestCase):
             expected = fun(x, y)
             out = imported_fun(x, y)[0]
             self.assertTrue(mx.array_equal(expected, out))
+
+    def test_export_unique(self):
+        path = os.path.join(self.test_dir, "fn.mlxfn")
+
+        # the fixed output size is what makes this exportable. The input is
+        # fixed so that the padded, exact and truncated cases are all covered
+        # rather than left to chance.
+        x = mx.array([3, 1, 2, 1, 3, 2, 1, 0, 2, 1])  # four unique values
+        for size, fill_value in ((10, None), (6, -1), (4, None), (2, None)):
+
+            def fun(a):
+                return mx.unique(
+                    a,
+                    size,
+                    return_index=True,
+                    return_inverse=True,
+                    return_counts=True,
+                    fill_value=fill_value,
+                )
+
+            mx.export_function(path, fun, x)
+            imported_fun = mx.import_function(path)
+            expected = fun(x)
+            out = imported_fun(x)
+            self.assertEqual(len(out), len(expected))
+            for e, o in zip(expected, out):
+                self.assertTrue(mx.array_equal(e, o))
 
     def test_export_conv(self):
         path = os.path.join(self.test_dir, "fn.mlxfn")

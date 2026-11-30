@@ -246,6 +246,21 @@ MLX_HIGHWAY_BOOL_SIMD(16)
 #undef MLX_HIGHWAY_BOOL_SIMD
 
 template <typename T, int N>
+Simd<T, N> floor_divide(Simd<T, N> a, Simd<T, N> b) {
+  if constexpr (std::is_integral_v<T>) {
+    Simd<T, N> out;
+    for (int i = 0; i < N; ++i) {
+      out[i] = floor_divide(Simd<T, 1>(a[i]), Simd<T, 1>(b[i])).value;
+    }
+    return out;
+  } else if constexpr (is_complex<T>) {
+    return a / b;
+  } else {
+    return floor(divide(a, b));
+  }
+}
+
+template <typename T, int N>
 struct Simd {
   static constexpr int size = N;
   using D = highway_detail::D<T, N>;

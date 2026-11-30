@@ -55,8 +55,11 @@ Simd<T, N> exp(Simd<T, N> in) {
     Simd<float, N> x_init = in;
     auto x = x_init * 1.442695f; // multiply with log_2(e)
     Simd<float, N> ipart, fpart;
-    ipart = floor(x + 0.5);
-    fpart = x - ipart;
+    ipart = floor(x + 0.5f);
+    // Form x * log2(e) - ipart without the rounding error of the product:
+    // 1.442695f is the float32 nearest to log2(e); 1.925963e-8f is the rest.
+    fpart = fma(x_init, Simd<float, N>(1.442695f), -ipart);
+    fpart = fma(x_init, Simd<float, N>(1.925963e-8f), fpart);
 
     x = 1.535336188319500e-4f;
     x = fma(x, fpart, 1.339887440266574e-3f);
@@ -67,13 +70,13 @@ Simd<T, N> exp(Simd<T, N> in) {
     x = fma(x, fpart, 1.000000000000000f);
 
     // generate 2**ipart in the floating point representation using integer
-    // bitshifting. The exponent field is ipart + 127. ipart is integral, so
-    // adding 1.5 * 2**23 + 127 puts ipart + 127 in the low bits of the
-    // mantissa, and the shift by 23 keeps only these bits. This is exact for
-    // |ipart| < 2**22, other lanes are replaced below. Nothing converts a
-    // float to an integer.
-    Simd<float, N> magic = ipart + 12583039.0f;
-    auto epart = bit_cast<Simd<uint32_t, N>>(magic) << 23;
+    // bitshifting. Adding 1.5 * 2**23 puts the integer value of ipart in the
+    // low bits of the mantissa, which avoids a float to int conversion that is
+    // undefined for inf, nan and large values. The result is only used for
+    // |x| <= 88, the selects below handle the rest. Unsigned math wraps.
+    auto ibits = bit_cast<Simd<uint32_t, N>>(ipart + 12582912.0f);
+    constexpr uint32_t bias = 127u - 0x4B400000u;
+    Simd<uint32_t, N> epart = (ibits + bias) << 23;
 
     // Deal with NaN and Inf
     auto result =
