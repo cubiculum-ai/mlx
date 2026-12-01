@@ -4717,24 +4717,18 @@ std::vector<array> Scatter::vjp(
           throw std::invalid_argument("");
       }
     } else if (num == primals.size() - 1) {
+      Shape slice_sizes(
+          updates.shape().end() - values.ndim(), updates.shape().end());
       switch (reduce_type_) {
         case Scatter::None:
         case Scatter::Sum: {
           // Gather the values from the cotangent
-          auto slice_sizes = cotangents[0].shape();
-          for (auto ax : axes_) {
-            slice_sizes[ax] = 1;
-          }
           vjps.push_back(
               gather(cotangents[0], indices, axes_, slice_sizes, stream()));
           break;
         }
         case Scatter::Max:
         case Scatter::Min: {
-          auto slice_sizes = cotangents[0].shape();
-          for (auto ax : axes_) {
-            slice_sizes[ax] = 1;
-          }
           auto gathered_cotan =
               gather(cotangents[0], indices, axes_, slice_sizes, stream());
           auto gathered_result =
@@ -6513,6 +6507,59 @@ std::pair<std::vector<array>, std::vector<int>> Inverse::vmap(
   auto out =
       tri_ ? linalg::tri_inv(a, upper_, stream()) : linalg::inv(a, stream());
   return {{out}, {ax}};
+}
+
+std::vector<array> LUF::vjp(
+    const std::vector<array>&,
+    const std::vector<array>& cotangents,
+    const std::vector<int>&,
+    const std::vector<array>& outputs) {
+  // Same rule as jax and PyTorch for a = l[row_idx] @ u. The g2 terms cover
+  // non-square a.
+  auto s = stream();
+  auto& lu = outputs[0];
+  auto& cotan = cotangents[0];
+  int m = lu.shape(-2);
+  int n = lu.shape(-1);
+  int k = std::min(m, n);
+
+  auto block = [&](const array& x, int r0, int r1, int c0, int c1) {
+    Shape start(x.ndim(), 0);
+    auto stop = x.shape();
+    start[x.ndim() - 2] = r0;
+    stop[x.ndim() - 2] = r1;
+    start[x.ndim() - 1] = c0;
+    stop[x.ndim() - 1] = c1;
+    return slice(x, std::move(start), std::move(stop), s);
+  };
+  auto mT = [&](const array& x) { return swapaxes(x, -1, -2, s); };
+
+  auto l =
+      add(tril(block(lu, 0, m, 0, k), -1, s), eye(m, k, 0, lu.dtype(), s), s);
+  auto u = triu(block(lu, 0, k, 0, n), 0, s);
+  auto l1 = block(l, 0, k, 0, k);
+  auto u1 = block(u, 0, k, 0, k);
+  auto g1 = block(cotan, 0, k, 0, k);
+  auto g2 = n > k ? block(cotan, 0, m, k, n) : block(cotan, k, m, 0, n);
+
+  auto phi_l = matmul(mT(l1), tril(g1, -1, s), s);
+  auto phi_u = matmul(triu(g1, 0, s), mT(u1), s);
+  if (n > k) {
+    phi_l = subtract(phi_l, matmul(g2, mT(block(u, 0, k, k, n)), s), s);
+  } else if (m > k) {
+    phi_u = subtract(phi_u, matmul(mT(block(l, k, m, 0, k)), g2, s), s);
+  }
+  auto phi = add(tril(phi_l, -1, s), triu(phi_u, 0, s), s);
+
+  auto l1_inv_t = mT(linalg::tri_inv(l1, /* upper = */ false, s));
+  auto u1_inv_t = mT(linalg::tri_inv(u1, /* upper = */ true, s));
+  auto grad = matmul(matmul(l1_inv_t, phi, s), u1_inv_t, s);
+  if (n > k) {
+    grad = concatenate({grad, matmul(l1_inv_t, g2, s)}, -1, s);
+  } else if (m > k) {
+    grad = concatenate({grad, matmul(g2, u1_inv_t, s)}, -2, s);
+  }
+  return {take_along_axis(grad, expand_dims(outputs[2], -1, s), -2, s)};
 }
 
 std::pair<std::vector<array>, std::vector<int>> View::vmap(

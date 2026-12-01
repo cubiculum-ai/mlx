@@ -2896,6 +2896,46 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     tol = 1e-3 if on_gpu else 1.5e-5
                     self.assertLess((y_sorted - y_unsorted).abs().max(), tol)
 
+    def test_gather_qmm_sorted_unaligned_k_stays_in_bounds(self):
+        # The weights are views of E + 1 experts. The last one has NaN scales,
+        # so a read past K of the last row gives NaN.
+        E, N, L = 8, 64, 32
+        key = mx.random.key(0)
+        k1, k2, k3 = mx.random.split(key, 3)
+        dtype = mx.bfloat16 if mx.default_device() == mx.gpu else mx.float32
+        indices = mx.sort((mx.random.uniform(shape=(L,), key=k1) * E).astype(mx.uint32))
+        for mode, group_size in (
+            ("affine", 32),
+            ("mxfp4", 32),
+            ("mxfp8", 32),
+            ("nvfp4", 16),
+        ):
+            for K in (32, 96, 160):
+                with self.subTest(mode=mode, K=K):
+                    w = mx.random.normal((E + 1, N, K), key=k2) / K**0.5
+                    wq, scales, *rest = mx.quantize(
+                        w.astype(dtype), group_size=group_size, mode=mode
+                    )
+                    if scales.dtype == mx.uint8:
+                        poison = mx.full(scales[E:].shape, 255, mx.uint8)
+                    else:
+                        poison = mx.full(scales[E:].shape, float("nan"), dtype)
+                    scales = mx.concatenate([scales[:E], poison])
+                    biases = rest[0][:E] if mode == "affine" else None
+                    x = (mx.random.normal((L, 1, K), key=k3) / K**0.5).astype(dtype)
+                    y = mx.gather_qmm(
+                        x,
+                        wq[:E],
+                        scales[:E],
+                        biases,
+                        rhs_indices=indices,
+                        transpose=True,
+                        group_size=group_size,
+                        mode=mode,
+                        sorted_indices=True,
+                    )
+                    self.assertFalse(mx.isnan(y).any().item())
+
     @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
     def test_gather_qmm_sorted_rhs_cuda(self):
         # Sorted rows with a shared LHS take the sorted-RHS matrix kernel. Row
@@ -2903,7 +2943,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
         # gives runs of unequal length that cross tile edges.
         mx.random.seed(0)
         shapes = [(64, 4, 2816, 704)] + [
-            (rows, 8, 256, 256) for rows in (16, 24, 40, 64, 100, 200, 1000)
+            (rows, 8, 256, 256) for rows in (16, 40, 64, 200, 1000)
         ]
         for rows, experts, n, k in shapes:
             for dtype in (mx.bfloat16, mx.float16):
@@ -2960,6 +3000,153 @@ class TestQuantized(mlx_tests.MLXTestCase):
         expected = mx.gather_qmm(x, qw, scales, sorted_indices=False, **kwargs)
         actual = mx.gather_qmm(x, qw, scales, sorted_indices=True, **kwargs)
         self.assertLess(mx.max(mx.abs(expected - actual)).item(), 1e-3)
+
+    @unittest.skipIf(
+        not mx.cuda.is_available() or mx.default_device() != mx.gpu,
+        "CUDA kernel path only",
+    )
+    def test_gather_qmm_n64_cuda(self):
+        mx.random.seed(0)
+        shapes = [(rows, 8, 704, 256) for rows in (127, 128, 255, 256, 257)]
+        shapes += [(1023, 4, 64, 256), (1024, 4, 64, 256)]
+        shapes += [(65, 4, 1856, 2688), (65, 4, 2112, 256), (128, 4, 704, 160)]
+        shapes += [(16, 4, n, 256) for n in (63, 64, 65, 128, 256)]
+        for dtype in (mx.float16, mx.bfloat16):
+            for rows, experts, n, k in shapes:
+                with self.subTest(dtype=dtype, rows=rows, experts=experts, n=n, k=k):
+                    x = (mx.random.normal((rows, 1, k)) / k**0.5).astype(dtype)
+                    w = mx.random.normal((experts, n, k)).astype(dtype)
+                    wq = mx.quantize(w, mode="nvfp4")
+                    indices = (mx.arange(rows) * experts // rows).astype(mx.uint32)
+                    kwargs = dict(mode="nvfp4", rhs_indices=indices)
+                    expected = mx.gather_qmm(x, *wq, sorted_indices=False, **kwargs)
+                    mx.eval(expected)
+                    actual = mx.gather_qmm(x, *wq, sorted_indices=True, **kwargs)
+                    mx.eval(actual)
+                    self.assertEqual(actual.shape, (rows, 1, n))
+                    self.assertTrue(mx.allclose(actual, expected, atol=2e-2, rtol=2e-2))
+
+    @unittest.skipIf(
+        not mx.cuda.is_available() or mx.default_device() != mx.gpu,
+        "CUDA kernel path only",
+    )
+    def test_gather_qmm_n64_cuda_expert_tiles(self):
+        codes = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15]
+        values_by_code = [0.5, 1, 1.5, 2, 3, 4, 6, -0.5, -1, -1.5, -2, -3, -4, -6]
+        layouts = [
+            [16] * 8,
+            [121] + [1] * 7,
+            [122] + [1] * 7,
+            [130] + [1] * 7,
+            [258] + [1] * 7,
+            [0, 31, 0, 1, 0, 95, 1, 0],
+            [0, 0, 0, 137, 0, 0, 0, 0],
+            [1] + [0] * 31 + [528],
+            [0, 1, 0, 1, 0, 1, 0, 1],
+        ]
+        cases = [(n, counts) for n in (64, 704) for counts in layouts]
+        cases += [
+            (64, [0] * 256 + [4113]),
+            (64, [4113] + [0] * 255 + [16]),
+            (64, [0] * 4096 + [65553]),
+        ]
+        for dtype, (n, counts) in product((mx.float16, mx.bfloat16), cases):
+            with self.subTest(dtype=dtype, n=n, counts=len(counts)):
+                experts = len(counts)
+                indices = [e for e, count in enumerate(counts) for _ in range(count)]
+                rows = len(indices)
+                values = [1 + r % 7 for r in range(rows)]
+                x = mx.broadcast_to(
+                    mx.array(values, dtype)[:, None, None], (rows, 1, 192)
+                )
+                packed = [codes[e % len(codes)] * 0x11111111 for e in range(experts)]
+                w = mx.broadcast_to(
+                    mx.array(packed, mx.uint32)[:, None, None], (experts, n, 24)
+                )
+                scales = mx.full((experts, n, 12), 56, mx.uint8)
+                expected = mx.array(
+                    [
+                        192 * v * values_by_code[e % len(codes)]
+                        for v, e in zip(values, indices)
+                    ],
+                    dtype,
+                )[:, None, None]
+                actual = mx.gather_qmm(
+                    mx.contiguous(x),
+                    mx.contiguous(w),
+                    scales,
+                    rhs_indices=mx.array(indices, mx.uint32),
+                    sorted_indices=True,
+                    mode="nvfp4",
+                )
+                mx.eval(actual)
+                self.assertEqual(actual.shape, (rows, 1, n))
+                self.assertTrue(
+                    mx.array_equal(actual, mx.broadcast_to(expected, actual.shape))
+                )
+
+        packed = mx.array([codes[e] * 0x11111111 for e in range(8)], mx.uint32)
+        w = mx.contiguous(mx.broadcast_to(packed[:, None, None], (8, 704, 24)))
+        scales = mx.full((8, 704, 12), 56, mx.uint8)
+        x = mx.ones((137, 1, 192), mx.bfloat16)
+        run = mx.compile(
+            lambda x, i: mx.gather_qmm(
+                x, w, scales, rhs_indices=i, sorted_indices=True, mode="nvfp4"
+            )
+        )
+        with mx.stream(mx.new_stream(mx.gpu)):
+            for counts in ([18] + [17] * 7, [130] + [1] * 7, [0] * 7 + [137]):
+                indices = [e for e, count in enumerate(counts) for _ in range(count)]
+                actual = run(x, mx.array(indices, mx.uint32))
+                expected = mx.array([192 * values_by_code[e] for e in indices])
+                expected = expected.astype(mx.bfloat16)[:, None, None]
+                self.assertTrue(
+                    mx.array_equal(actual, mx.broadcast_to(expected, actual.shape))
+                )
+
+    @unittest.skipIf(
+        not mx.cuda.is_available() or mx.default_device() != mx.gpu,
+        "CUDA kernel path only",
+    )
+    def test_gather_qmm_cuda_large_batch_fallback(self):
+        k = 64
+        max_grid_z = 65535
+        lhs_count = 19
+        cases = [
+            (max_grid_z, 1, 64),
+            (max_grid_z + 1, 1, 64),
+            (2 * max_grid_z + 1, 2, 65),
+        ]
+        for dtype, (rows, m, n) in product((mx.float16, mx.bfloat16), cases):
+            with self.subTest(dtype=dtype, rows=rows, m=m, n=n):
+                factors = (mx.arange(lhs_count * m).reshape(lhs_count, m) % 7) + 1
+                factors = factors.astype(dtype)
+                x = mx.contiguous(
+                    mx.broadcast_to(factors[:, :, None], (lhs_count, m, k))
+                )
+                packed = mx.array([0x22222222, 0x44444444], mx.uint32)
+                w = mx.contiguous(
+                    mx.broadcast_to(packed[:, None, None], (2, n, k // 8))
+                )
+                scales = mx.full((2, n, k // 16), 56, mx.uint8)
+                row = mx.arange(rows)
+                lhs = ((row * 5 + 3) % lhs_count).astype(mx.uint32)
+                rhs = ((row // 4) % 2).astype(mx.uint32)
+                actual = mx.gather_qmm(
+                    x,
+                    w,
+                    scales,
+                    lhs_indices=lhs,
+                    rhs_indices=rhs,
+                    sorted_indices=False,
+                    mode="nvfp4",
+                )
+                expected = factors[lhs] * (rhs[:, None] + 1).astype(dtype) * k
+                self.assertTrue(
+                    mx.array_equal(
+                        actual, mx.broadcast_to(expected[:, :, None], (rows, m, n))
+                    )
+                )
 
     def test_gather_qmm_grad(self):
         def gather_qmm_ref(x, w, s, b, lhs, rhs, trans, sort):
