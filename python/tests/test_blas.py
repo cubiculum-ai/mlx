@@ -1,8 +1,9 @@
 # Copyright © 2023-2024 Apple Inc.
 
 import math
+import os
 import unittest
-from itertools import permutations
+from itertools import product
 
 import mlx.core as mx
 import mlx_tests
@@ -452,14 +453,26 @@ class TestBlas(mlx_tests.MLXTestCase):
                     shape_values = (B, ksl, Dk)
 
                     # Prepare numpy arrays
-                    q_np = np.random.uniform(-scale, scale, size=shape_queries).astype(np_dtype)
-                    k_np = np.random.uniform(-scale, scale, size=shape_keys).astype(np_dtype)
-                    v_np = np.random.uniform(-scale, scale, size=shape_values).astype(np_dtype)
+                    q_np = np.random.uniform(-scale, scale, size=shape_queries).astype(
+                        np_dtype
+                    )
+                    k_np = np.random.uniform(-scale, scale, size=shape_keys).astype(
+                        np_dtype
+                    )
+                    v_np = np.random.uniform(-scale, scale, size=shape_values).astype(
+                        np_dtype
+                    )
 
                     # Rearrange to move heads up
-                    q_np_reshape = q_np.reshape(B, qsl, n_kv_heads, factor, -1).transpose(0, 2, 3, 1, 4)
-                    k_np_reshape = k_np.reshape(B, ksl, n_kv_heads, 1, -1).transpose(0, 2, 3, 4, 1)
-                    v_np_reshape = v_np.reshape(B, ksl, n_kv_heads, 1, -1).transpose(0, 2, 3, 1, 4)
+                    q_np_reshape = q_np.reshape(
+                        B, qsl, n_kv_heads, factor, -1
+                    ).transpose(0, 2, 3, 1, 4)
+                    k_np_reshape = k_np.reshape(B, ksl, n_kv_heads, 1, -1).transpose(
+                        0, 2, 3, 4, 1
+                    )
+                    v_np_reshape = v_np.reshape(B, ksl, n_kv_heads, 1, -1).transpose(
+                        0, 2, 3, 1, 4
+                    )
 
                     # Do attn style matmul
                     s_np = q_np_reshape @ k_np_reshape
@@ -472,9 +485,15 @@ class TestBlas(mlx_tests.MLXTestCase):
                     v_mx = mx.array(v_np)
 
                     # Rearrange to move heads up
-                    q_mx_reshape = q_mx.reshape(B, qsl, n_kv_heads, factor, -1).transpose(0, 2, 3, 1, 4)
-                    k_mx_reshape = k_mx.reshape(B, ksl, n_kv_heads, 1, -1).transpose(0, 2, 3, 4, 1)
-                    v_mx_reshape = v_mx.reshape(B, ksl, n_kv_heads, 1, -1).transpose(0, 2, 3, 1, 4)
+                    q_mx_reshape = q_mx.reshape(
+                        B, qsl, n_kv_heads, factor, -1
+                    ).transpose(0, 2, 3, 1, 4)
+                    k_mx_reshape = k_mx.reshape(B, ksl, n_kv_heads, 1, -1).transpose(
+                        0, 2, 3, 4, 1
+                    )
+                    v_mx_reshape = v_mx.reshape(B, ksl, n_kv_heads, 1, -1).transpose(
+                        0, 2, 3, 1, 4
+                    )
 
                     # Do attn style matmul
                     s_mx = q_mx_reshape @ k_mx_reshape
@@ -601,8 +620,11 @@ class TestBlas(mlx_tests.MLXTestCase):
                 self.assertListEqual(list(out_np.shape), list(out_mx.shape))
                 self.assertTrue(np.allclose(out_mx, out_np, atol=0.05 * scale))
 
-        nt_np = lambda b: b.swapaxes(-1, -2)
-        nt_mx = lambda b: mx.swapaxes(b, -1, -2)
+        def nt_np(b):
+            return b.swapaxes(-1, -2)
+
+        def nt_mx(b):
+            return mx.swapaxes(b, -1, -2)
 
         for dtype in (mx.float32, mx.float16, mx.bfloat16):
             for M in (1, 2, 3, 5, 8, 11, 16):
@@ -924,6 +946,32 @@ class TestBlas(mlx_tests.MLXTestCase):
                 c = mx.ones((4, 250), dtype=dtype)
                 out = mx.addmm(c, a, mx.swapaxes(b, -1, -2), 0.125, 0.0)
                 self.assertTrue(np.allclose(out.astype(mx.float32), 12800.0))
+
+    def test_thin_matmul(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("requires GPU")
+
+        # few output columns or few rows with a transposed b takes the thin NAX
+        # kernel on Metal.
+        np.random.seed(0)
+        shapes = [(2048, 64, 2048), (2049, 48, 300), (4100, 16, 1), (1025, 24, 63)]
+        shapes += [(20, 300, 1), (33, 1000, 999), (64, 2560, 128)]
+        for M, N, K in shapes:
+            scale = K**-0.5
+            a_np = np.random.normal(0.0, scale, (M, K)).astype(np.float32)
+            b_np = np.random.normal(0.0, scale, (N, K)).astype(np.float32)
+            c_np = np.random.normal(0.0, scale, (N,)).astype(np.float32)
+            for dtype in (mx.float16, mx.bfloat16):
+                a, b, c = (mx.array(x).astype(dtype) for x in (a_np, b_np, c_np))
+                a_r, b_r, c_r = (np.array(x.astype(mx.float32)) for x in (a, b, c))
+                ref = a_r @ b_r.T
+                for layout, b_mx in (("nt", b.T), ("nn", mx.contiguous(b.T))):
+                    with self.subTest(shape=(M, N, K), dtype=str(dtype), layout=layout):
+                        out = (a @ b_mx).astype(mx.float32)
+                        self.assertTrue(np.allclose(out, ref, 1e-2, 0.05 * scale))
+                        out = mx.addmm(c, a, b_mx, 0.5, 2.0).astype(mx.float32)
+                        ref_c = 0.5 * ref + 2.0 * c_r
+                        self.assertTrue(np.allclose(out, ref_c, 1e-2, 0.125 * scale))
 
     def test_matmul_large_output(self):
         if not mx.cuda.is_available() or mx.default_device() == mx.cpu:
@@ -1661,6 +1709,61 @@ class TestBlas(mlx_tests.MLXTestCase):
         s = mx.reshape(s, (2, 2, 4, 2))
         c = mx.segmented_mm(a, a.T, s)
         self.assertEqual(c.shape, (2, 2, 4, 10, 10))
+
+    @unittest.skipIf("CI" in os.environ, "No device that supports grouped_mm in CI")
+    def test_grouped_mm(self):
+        def token_offsets(sizes):
+            offsets = [sum(sizes[:g]) for g in range(len(sizes))]
+            return mx.array(offsets, mx.int32).reshape(len(sizes), 1, 1)
+
+        def grouped_mm_ref(a, b, sizes):
+            c = []
+            lo = 0
+            for g, size in enumerate(sizes):
+                if size > 0:
+                    c.append(a[lo : lo + size] @ b[g])
+                lo += size
+            return mx.concatenate(c, axis=0)
+
+        K, N = 64, 32
+        allocations = [
+            [16, 16, 16, 16],
+            [5, 11, 1, 47],
+            [5, 11, 1, 47, 15],
+            [0, 7, 9, 0],
+            [0, 0, 0, 24],
+            [64],
+        ]
+        # in cudnn's grouped matmul tf32 can't be disabled.
+        # So we only test float16 and bfloat16 for now.
+        dtypes = [(mx.float16, 1e-3), (mx.bfloat16, 1e-2)]
+
+        for allocation, b_transposed, a_transposed, (dtype, tol) in product(
+            allocations, (True, False), (True, False), dtypes
+        ):
+            with self.subTest(
+                sizes=allocation,
+                b_transposed=b_transposed,
+                a_transposed=a_transposed,
+                dtype=dtype,
+            ):
+                E = len(allocation)
+                T = sum(allocation)
+                a_shape = (K, T) if a_transposed else (T, K)
+                b_shape = (E, N, K) if b_transposed else (E, K, N)
+                a = mx.random.normal(a_shape, dtype=dtype)
+                b = mx.random.normal(b_shape, dtype=dtype)
+                if a_transposed:
+                    a = a.swapaxes(-1, -2)
+                if b_transposed:
+                    b = b.swapaxes(-1, -2)
+                offsets = token_offsets(allocation)
+
+                c1 = grouped_mm_ref(a, b, allocation)
+                c2 = mx.grouped_mm(a, b, token_offsets=offsets)
+                self.assertEqual(c2.shape, (T, N))
+                self.assertEqual(c2.dtype, dtype)
+                self.assertTrue(mx.allclose(c1, c2, rtol=tol, atol=tol))
 
     def test_gemv_gemm_same_precision(self):
         mx.random.seed(0)

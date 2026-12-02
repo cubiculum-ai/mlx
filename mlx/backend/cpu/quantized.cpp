@@ -726,18 +726,148 @@ void fp_qmm_dispatch_mode(
   }
 }
 
+// Block scaled fp8 ("fp8" mode): e4m3 elements with one floating point scale
+// per [tile, tile] block of the unpacked matrix, so the scale of element
+// (r, c) is scales[r / tile, c / tile]. Edge tiles may be partial.
+template <typename T>
+void fp8_block_qmm_t(
+    T* result,
+    const T* x,
+    const uint8_t* w,
+    const float* scales,
+    int M,
+    int N,
+    int K,
+    int tile) {
+  int scale_cols = (K + tile - 1) / tile;
+  for (int m = 0; m < M; m++) {
+    for (int n = 0; n < N; n++) {
+      const uint8_t* w_row = w + static_cast<size_t>(n) * K;
+      const float* scales_row =
+          scales + static_cast<size_t>(n / tile) * scale_cols;
+      float sum = 0.0f;
+      for (int k = 0; k < K; k += tile) {
+        int k_end = std::min(k + tile, K);
+        float gsum = 0.0f;
+        for (int kk = k; kk < k_end; kk++) {
+          gsum += static_cast<float>(x[kk]) *
+              static_cast<float>(detail::FromFP8{}(w_row[kk]));
+        }
+        sum += scales_row[k / tile] * gsum;
+      }
+      result[n] = static_cast<T>(sum);
+    }
+    result += N;
+    x += K;
+  }
+}
+
+template <typename T>
+void fp8_block_qmm(
+    T* result,
+    const T* x,
+    const uint8_t* w,
+    const float* scales,
+    int M,
+    int N,
+    int K,
+    int tile,
+    float* acc) {
+  int scale_cols = (N + tile - 1) / tile;
+  for (int m = 0; m < M; m++) {
+    std::fill(acc, acc + N, 0.0f);
+    for (int k = 0; k < K; k++) {
+      const uint8_t* w_row = w + static_cast<size_t>(k) * N;
+      const float* scales_row =
+          scales + static_cast<size_t>(k / tile) * scale_cols;
+      float xi = static_cast<float>(x[k]);
+      for (int n = 0; n < N; n++) {
+        acc[n] += xi * scales_row[n / tile] *
+            static_cast<float>(detail::FromFP8{}(w_row[n]));
+      }
+    }
+    for (int n = 0; n < N; n++) {
+      result[n] = static_cast<T>(acc[n]);
+    }
+    result += N;
+    x += K;
+  }
+}
+
+// Evaluates one (x, w) pair per entry of the index arrays. When the indices
+// are null the batches of x, w and scales are walked in order.
+template <typename T>
+void fp8_block_qmm_dispatch_typed(
+    array& out,
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array* lhs_indices,
+    const array* rhs_indices,
+    int tile,
+    bool transposed_w,
+    array& acc) {
+  int K = x.shape(-1);
+  int M = x.ndim() > 1 ? x.shape(-2) : 1;
+  int N = out.shape(-1);
+  bool gather = lhs_indices != nullptr;
+  bool batched_w = gather || w.ndim() > 2;
+  size_t w_els = batched_w ? w.shape(-1) * w.shape(-2) : 0;
+  size_t g_els = batched_w ? scales.shape(-1) * scales.shape(-2) : 0;
+  size_t batch_size = gather ? lhs_indices->size() : x.size() / (K * M);
+
+  auto out_ptr = out.data<T>();
+  auto x_ptr = x.data<T>();
+  auto w_ptr = w.data<uint32_t>();
+  auto scales_ptr = scales.data<float>();
+  for (size_t i = 0; i < batch_size; i++) {
+    size_t x_idx = i;
+    size_t w_idx = i;
+    if (gather) {
+      x_idx = lhs_indices->data<uint32_t>()[elem_to_loc(
+          i, lhs_indices->shape(), lhs_indices->strides())];
+      w_idx = rhs_indices->data<uint32_t>()[elem_to_loc(
+          i, rhs_indices->shape(), rhs_indices->strides())];
+    }
+    auto x_i = x_ptr + elem_to_loc(x_idx * M * K, x.shape(), x.strides());
+    auto w_i = reinterpret_cast<const uint8_t*>(
+        w_ptr + elem_to_loc(w_idx * w_els, w.shape(), w.strides()));
+    auto scales_i = scales_ptr +
+        elem_to_loc(w_idx * g_els, scales.shape(), scales.strides());
+    if (transposed_w) {
+      fp8_block_qmm_t<T>(
+          out_ptr + i * M * N, x_i, w_i, scales_i, M, N, K, tile);
+    } else {
+      fp8_block_qmm<T>(
+          out_ptr + i * M * N,
+          x_i,
+          w_i,
+          scales_i,
+          M,
+          N,
+          K,
+          tile,
+          acc.data<float>());
+    }
+  }
+}
+
 template <typename T>
 void fp_qmm_dispatch_typed(
     array& out,
     const array& x,
     const array& w,
     const array& scales,
+    QuantizationMode mode,
     int group_size,
     int bits,
     bool transposed_w,
     array& acc,
     float inv_scale_enc) {
-  if (bits == 8) {
+  if (mode == QuantizationMode::Fp8) {
+    fp8_block_qmm_dispatch_typed<T>(
+        out, x, w, scales, nullptr, nullptr, group_size, transposed_w, acc);
+  } else if (bits == 8) {
     fp_qmm_dispatch_mode<T, 32, 8>(
         out, x, w, scales, transposed_w, acc, inv_scale_enc);
   } else if (group_size == 32) {
@@ -754,6 +884,7 @@ void fp_qmm_dispatch(
     const array& x,
     const array& w,
     const array& scales,
+    QuantizationMode mode,
     int group_size,
     int bits,
     bool transposed_w,
@@ -766,6 +897,7 @@ void fp_qmm_dispatch(
           x,
           w,
           scales,
+          mode,
           group_size,
           bits,
           transposed_w,
@@ -778,6 +910,7 @@ void fp_qmm_dispatch(
           x,
           w,
           scales,
+          mode,
           group_size,
           bits,
           transposed_w,
@@ -790,6 +923,7 @@ void fp_qmm_dispatch(
           x,
           w,
           scales,
+          mode,
           group_size,
           bits,
           transposed_w,
@@ -985,11 +1119,23 @@ void fp_bs_qmm_dispatch_typed(
     const array& scales,
     const array& lhs_indices,
     const array& rhs_indices,
+    QuantizationMode mode,
     int group_size,
     int bits,
     bool transposed_w,
     array& acc) {
-  if (bits == 8) {
+  if (mode == QuantizationMode::Fp8) {
+    fp8_block_qmm_dispatch_typed<T>(
+        out,
+        x,
+        w,
+        scales,
+        &lhs_indices,
+        &rhs_indices,
+        group_size,
+        transposed_w,
+        acc);
+  } else if (bits == 8) {
     fp_bs_qmm_dispatch_mode<T, 32, 8>(
         out, x, w, scales, lhs_indices, rhs_indices, transposed_w, acc);
   } else if (group_size == 32) {
@@ -1008,6 +1154,7 @@ void fp_bs_qmm_dispatch(
     const array& scales,
     const array& lhs_indices,
     const array& rhs_indices,
+    QuantizationMode mode,
     int group_size,
     int bits,
     bool transposed_w,
@@ -1021,6 +1168,7 @@ void fp_bs_qmm_dispatch(
           scales,
           lhs_indices,
           rhs_indices,
+          mode,
           group_size,
           bits,
           transposed_w,
@@ -1034,6 +1182,7 @@ void fp_bs_qmm_dispatch(
           scales,
           lhs_indices,
           rhs_indices,
+          mode,
           group_size,
           bits,
           transposed_w,
@@ -1047,6 +1196,7 @@ void fp_bs_qmm_dispatch(
           scales,
           lhs_indices,
           rhs_indices,
+          mode,
           group_size,
           bits,
           transposed_w,
@@ -1089,8 +1239,9 @@ void QuantizedMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
   }
 #if defined(MLX_USE_HIGHWAY_KERNELS)
   // Keep the one-bit and mixed-scale contracts from the generic CPU kernels.
-  const bool use_generic = mode_ == QuantizationMode::Affine &&
-      (bits_ == 1 || inputs[0].dtype() != inputs[2].dtype());
+  const bool use_generic = mode_ == QuantizationMode::Fp8 ||
+      (mode_ == QuantizationMode::Affine &&
+       (bits_ == 1 || inputs[0].dtype() != inputs[2].dtype()));
   if (!use_generic) {
     cpu::quantized_matmul_highway(inputs, out, stream(), mode_, group_size_, bits_, transpose_);
     return;
@@ -1106,6 +1257,16 @@ void QuantizedMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
   auto scales = ensure_row_contiguous(scales_pre, encoder, stream());
 
   out.set_data(allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  if (x.size() == 0) {
+    encoder.set_output_array(out);
+    encoder.dispatch([out_ptr = out.data<void>(), nbytes = out.nbytes()]() {
+      std::memset(out_ptr, 0, nbytes);
+    });
+    return;
+  }
 
   encoder.set_input_array(x);
   encoder.set_input_array(w);
@@ -1134,10 +1295,12 @@ void QuantizedMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
                       w = array::unsafe_weak_copy(w),
                       scales = array::unsafe_weak_copy(scales),
                       acc = array::unsafe_weak_copy(acc),
+                      mode_ = mode_,
                       group_size_ = group_size_,
                       bits_ = bits_,
                       transpose_ = transpose_]() mutable {
-      fp_qmm_dispatch(out, x, w, scales, group_size_, bits_, transpose_, acc);
+      fp_qmm_dispatch(
+          out, x, w, scales, mode_, group_size_, bits_, transpose_, acc);
     });
   }
 }
@@ -1148,8 +1311,9 @@ void GatherQMM::eval_cpu(const std::vector<array>& inputs, array& out) {
   }
 #if defined(MLX_USE_HIGHWAY_KERNELS)
   // Keep the one-bit and mixed-scale contracts from the generic CPU kernels.
-  const bool use_generic = mode_ == QuantizationMode::Affine &&
-      (bits_ == 1 || inputs[0].dtype() != inputs[2].dtype());
+  const bool use_generic = mode_ == QuantizationMode::Fp8 ||
+      (mode_ == QuantizationMode::Affine &&
+       (bits_ == 1 || inputs[0].dtype() != inputs[2].dtype()));
   if (!use_generic) {
     cpu::gather_qmm_highway(inputs, out, stream(), mode_, group_size_, bits_, transpose_);
     return;
@@ -1181,6 +1345,16 @@ void GatherQMM::eval_cpu(const std::vector<array>& inputs, array& out) {
   auto scales = ensure_row_contiguous_last_dims(scales_pre);
 
   out.set_data(allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  if (x.size() == 0) {
+    encoder.set_output_array(out);
+    encoder.dispatch([out_ptr = out.data<void>(), nbytes = out.nbytes()]() {
+      std::memset(out_ptr, 0, nbytes);
+    });
+    return;
+  }
 
   encoder.set_input_array(x);
   encoder.set_input_array(w);
@@ -1225,6 +1399,7 @@ void GatherQMM::eval_cpu(const std::vector<array>& inputs, array& out) {
                       lhs_indices = array::unsafe_weak_copy(lhs_indices),
                       rhs_indices = array::unsafe_weak_copy(rhs_indices),
                       acc = array::unsafe_weak_copy(acc),
+                      mode_ = mode_,
                       group_size_ = group_size_,
                       bits_ = bits_,
                       transpose_ = transpose_]() mutable {
@@ -1235,6 +1410,7 @@ void GatherQMM::eval_cpu(const std::vector<array>& inputs, array& out) {
           scales,
           lhs_indices,
           rhs_indices,
+          mode_,
           group_size_,
           bits_,
           transpose_,
@@ -1247,7 +1423,8 @@ uint8_t to_fp8_e8m0(float x) {
   if (!std::isfinite(x)) {
     return 0xFF;
   }
-  if (x < 0.0f) {
+  // 0 and -0 have no finite log2. They get the smallest scale.
+  if (!(x > 0.0f)) {
     return 0x00;
   }
   float le = std::log2(x);
@@ -1410,7 +1587,9 @@ void quantize(
       for (int k = 0; k < el_per_int; ++k) {
         float w_el = w[w_idx + j * el_per_int + k];
         w_el = std::rint((w_el - bias) / scale);
-        w_el = std::min(std::max(w_el, 0.0f), n_bins);
+        // As min on the GPU: NaN gives n_bins.
+        w_el = w_el < n_bins ? w_el : n_bins;
+        w_el = w_el > 0.0f ? w_el : 0.0f;
         out_el |= static_cast<uint64_t>(w_el) << (k * bits);
       }
       if (power_of_2_bits) {
@@ -1625,6 +1804,7 @@ void QQMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
                         ? array::unsafe_weak_copy(*global_scale_w)
                         : array({}, float32, nullptr, {}),
                     has_global_scales,
+                    mode = mode_,
                     group_size = group_size_,
                     bits = bits_]() mutable {
     float scale_enc_x = 1.0f;
@@ -1636,7 +1816,16 @@ void QQMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
     }
     dispatch_quantize_dequantize(x, xhat, bits, group_size, scale_enc_x);
     fp_qmm_dispatch(
-        out, xhat, w, scales, group_size, bits, true, acc, inv_scale_enc_w);
+        out,
+        xhat,
+        w,
+        scales,
+        mode,
+        group_size,
+        bits,
+        true,
+        acc,
+        inv_scale_enc_w);
   });
 }
 

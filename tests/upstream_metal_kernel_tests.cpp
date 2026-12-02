@@ -56,7 +56,7 @@ TEST_CASE("test upstream Metal two-pass attention preserves sparse masked keys")
   auto masked_scores = where(mask, zeros({1, 8, 1, length}, float32, Device::cpu), full({1, 8, 1, length}, -INFINITY, float32, Device::cpu), Device::cpu);
   auto repeated_values = repeat(astype(values, float32, Device::cpu), 4, 1, Device::cpu);
   auto expected = matmul(softmax(masked_scores, -1, true, Device::cpu), repeated_values, Device::cpu);
-  auto actual = fast::scaled_dot_product_attention(query, keys, values, 1.0f, "", mask);
+  auto actual = fast::scaled_dot_product_attention(query, keys, values, 1.0f, -1, "", mask);
   check_relative_rms(actual, expected, 0.003f);
 }
 

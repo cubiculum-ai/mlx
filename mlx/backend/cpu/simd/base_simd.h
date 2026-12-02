@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <complex>
 #include <functional>
 #include <type_traits>
@@ -29,6 +30,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <algorithm>
+#include <cstring>
 #include <complex>
 #include <functional>
 #include <limits>
@@ -147,6 +149,17 @@ Simd<T, 1> rsqrt(Simd<T, 1> in) {
 template <typename T>
 Simd<T, 1> recip(Simd<T, 1> in) {
   return T(1.0) / in;
+}
+
+template <typename T>
+Simd<bool, 1> signbit(Simd<T, 1> in) {
+  if constexpr (std::is_same_v<T, float16_t> || std::is_same_v<T, bfloat16_t>) {
+    uint16_t bits;
+    std::memcpy(&bits, &in.value, sizeof(bits));
+    return (bits & uint16_t{0x8000}) != 0;
+  } else {
+    return std::signbit(in.value);
+  }
 }
 
 #define DEFAULT_UNARY(name, op)    \
@@ -343,6 +356,39 @@ Simd<T, 1> divide(Simd<T, 1> a_, Simd<T, 1> b_) {
     }
   }
   return a / b;
+}
+
+template <typename T>
+Simd<T, 1> floor_divide(Simd<T, 1> a_, Simd<T, 1> b_) {
+  T a = a_.value;
+  T b = b_.value;
+  if constexpr (std::is_integral_v<T>) {
+    // Match DivMod at b == 0: divide returns 0 and remainder returns a, so
+    // signed negative a adjusts q by -1.
+    if (b == 0) {
+      if constexpr (is_signed_v<T>) {
+        return a < 0 ? T(-1) : T(0);
+      } else {
+        return T(0);
+      }
+    }
+    if constexpr (is_signed_v<T>) {
+      if (a == std::numeric_limits<T>::min() && b == -1) {
+        return a;
+      }
+    }
+    T q = a / b;
+    if constexpr (is_signed_v<T>) {
+      if (a % b != 0 && ((a < 0) != (b < 0))) {
+        q -= 1;
+      }
+    }
+    return q;
+  } else if constexpr (is_complex<T>) {
+    return a / b;
+  } else {
+    return floor(divide(a_, b_));
+  }
 }
 
 template <typename T>

@@ -2181,9 +2181,10 @@ TEST_CASE("test arithmetic binary ops") {
   // Integer division by zero gives quotient 0 and remainder a.
   if (default_device() == Device::cpu) {
     for (auto dt : {int8, int16, int32, int64, uint8, uint16, uint32, uint64}) {
-      auto num = astype(array({7, 0, 5}, {3}), dt);
-      auto den = zeros({3}, dt);
-      CHECK(array_equal(floor_divide(num, den), zeros({3}, dt)).item<bool>());
+      auto num = astype(array({7, 0, 5, -7}, {4}), dt);
+      auto den = zeros({4}, dt);
+      auto q = floor_divide(num, den);
+      CHECK(array_equal(q, zeros({4}, dt)).item<bool>());
       CHECK(array_equal(remainder(num, den), num).item<bool>());
     }
   }
@@ -2775,41 +2776,47 @@ std::vector<array> compare_abs_negative(const std::vector<array>& in) {
 } // namespace
 
 TEST_CASE("test compiled integer unary ops wrap around") {
-  // Scope switch to the cpu: compile() builds these kernels with the CPU JIT.
-  StreamContext sc(Device::cpu);
-  const int32_t imax = std::numeric_limits<int32_t>::max();
-  const int32_t imin = std::numeric_limits<int32_t>::min();
-  const int64_t lmax = std::numeric_limits<int64_t>::max();
-  const int64_t lmin = std::numeric_limits<int64_t>::min();
-  std::vector<int32_t> v32 = {imin, imin + 1, -1, 0, 1, imax};
-  std::vector<int64_t> v64 = {lmin, lmin + 1, -1, 0, 1, lmax};
+  // Each device builds the fused kernels with its own compiler.
+  for (auto device : {Device::cpu, Device::gpu}) {
+    if (device == Device::gpu && !metal::is_available()) {
+      continue;
+    }
+    INFO("device " << (device == Device::cpu ? "cpu" : "gpu"));
+    StreamContext sc(device);
+    const int32_t imax = std::numeric_limits<int32_t>::max();
+    const int32_t imin = std::numeric_limits<int32_t>::min();
+    const int64_t lmax = std::numeric_limits<int64_t>::max();
+    const int64_t lmin = std::numeric_limits<int64_t>::min();
+    std::vector<int32_t> v32 = {imin, imin + 1, -1, 0, 1, imax};
+    std::vector<int64_t> v64 = {lmin, lmin + 1, -1, 0, 1, lmax};
 
-  // Expected for x = MIN, MIN + 1, -1, 0, 1, MAX.
-  std::vector<std::vector<bool>> expected = {
-      {true, false, false, false, false, false}, // abs(x) < 0
-      {false, true, true, true, true, true}, // abs(x) >= 0
-      {false, true, true, false, false, false}, // -x > 0
-      {true, false, false, false, true, true}, // -x < 0
-      {true, false, false, true, false, false}, // -x == x
-  };
-  auto compiled = compile(compare_abs_negative);
-  auto check = [&](const std::vector<array>& inputs) {
-    auto out = compiled(inputs);
-    REQUIRE_EQ(out.size(), 5);
-    for (int i = 0; i < 5; ++i) {
-      array want(expected[i].begin(), {6}, bool_);
-      CHECK(same(out[i], want));
-    }
-  };
-  auto fresh = [](const auto& v, Dtype dtype) {
-    std::vector<array> inputs;
-    for (int i = 0; i < 5; ++i) {
-      inputs.push_back(array(v.begin(), {6}, dtype));
-    }
-    return inputs;
-  };
-  check(fresh(v32, int32));
-  check(fresh(v64, int64));
+    // Expected for x = MIN, MIN + 1, -1, 0, 1, MAX.
+    std::vector<std::vector<bool>> expected = {
+        {true, false, false, false, false, false}, // abs(x) < 0
+        {false, true, true, true, true, true}, // abs(x) >= 0
+        {false, true, true, false, false, false}, // -x > 0
+        {true, false, false, false, true, true}, // -x < 0
+        {true, false, false, true, false, false}, // -x == x
+    };
+    auto compiled = compile(compare_abs_negative);
+    auto check = [&](const std::vector<array>& inputs) {
+      auto out = compiled(inputs);
+      REQUIRE_EQ(out.size(), 5);
+      for (int i = 0; i < 5; ++i) {
+        array want(expected[i].begin(), {6}, bool_);
+        CHECK(same(out[i], want));
+      }
+    };
+    auto fresh = [](const auto& v, Dtype dtype) {
+      std::vector<array> inputs;
+      for (int i = 0; i < 5; ++i) {
+        inputs.push_back(array(v.begin(), {6}, dtype));
+      }
+      return inputs;
+    };
+    check(fresh(v32, int32));
+    check(fresh(v64, int64));
+  }
 }
 
 // The cases below check the integer sums and products that do not go through
@@ -2961,6 +2968,17 @@ TEST_CASE("test sum and prod of integers wrap around in every reduction") {
   w[0] = lmax;
   w[4] = 1;
   CHECK(equal_to<int64_t>(sum(array(w.begin(), {5}, int64)), {lmin}, {}));
+
+  // Lanes of one SIMD vector whose sum or product overflows: simd::sum and
+  // simd::prod must wrap too.
+  std::vector<int64_t> u(8, 0);
+  u[0] = lmax;
+  u[1] = 1;
+  CHECK(equal_to<int64_t>(sum(array(u.begin(), {8}, int64)), {lmin}, {}));
+  std::vector<int32_t> q(16, 1);
+  q[0] = imax;
+  q[1] = 3;
+  CHECK(equal_to<int32_t>(prod(array(q.begin(), {16}, int32)), {imax - 2}, {}));
 }
 
 TEST_CASE("test broadcast") {
@@ -3150,6 +3168,20 @@ TEST_CASE("test gather") {
   CHECK_EQ(out.item<int>(), 1);
   out = gather(x, {array({5}), array({1})}, {0, 1}, {1, 1});
   CHECK_EQ(out.item<int>(), 2);
+}
+
+TEST_CASE("test gather partial rows") {
+  auto x = reshape(arange(12), {3, 4});
+  auto out = gather(x, array({0, -2}), 0, {2, 2});
+  CHECK_EQ(out.shape(), Shape{2, 2, 2});
+  CHECK(array_equal(out, array({0, 1, 4, 5, 4, 5, 8, 9}, {2, 2, 2}))
+            .item<bool>());
+
+  x = reshape(arange(24), {3, 2, 4});
+  out = gather(x, array({1}), 0, {2, 1, 4});
+  CHECK_EQ(out.shape(), Shape{1, 2, 1, 4});
+  CHECK(array_equal(out, array({8, 9, 10, 11, 16, 17, 18, 19}, {1, 2, 1, 4}))
+            .item<bool>());
 }
 
 TEST_CASE("test take") {
@@ -4800,6 +4832,53 @@ TEST_CASE("test affine quantized matmul accumulates in float32 on the cpu") {
   }
 }
 
+TEST_CASE("test affine quantize of a NaN weight") {
+  // A NaN weight gets the largest code on each device, as Metal and CUDA
+  // give it (their min returns the other operand for NaN). It takes no part
+  // in the group's scale and bias, so the other codes do not change: compare
+  // with the row where it is the value of its neighbour.
+  auto w = reshape(astype(arange(64), float32) / 64.0f - 0.5f, {1, 64});
+  auto at5 = equal(arange(64), array(5));
+  auto w_nan = where(at5, array(NAN), w);
+  auto w_ref = where(at5, array(4.0f / 64.0f - 0.5f), w);
+  // 4-bit codes: element 5 is in bits 20 to 23 of the first word.
+  auto keep = where(
+      equal(arange(8), array(0)),
+      array(~(0xFu << 20), uint32),
+      array(0xFFFFFFFFu, uint32));
+  for (auto device : {Device::cpu, Device::gpu}) {
+    if (device == Device::gpu && !metal::is_available()) {
+      continue;
+    }
+    INFO("device " << (device == Device::cpu ? "cpu" : "gpu"));
+    auto q = quantize(w_nan, 64, 4, "affine", std::nullopt, device);
+    auto r = quantize(w_ref, 64, 4, "affine", std::nullopt, device);
+    auto word = take(flatten(q[0]), array(0));
+    auto code =
+        bitwise_and(right_shift(word, array(20, uint32)), array(15, uint32));
+    CHECK_EQ(code.item<uint32_t>(), 15);
+    CHECK(
+        array_equal(
+            bitwise_and(flatten(q[0]), keep), bitwise_and(flatten(r[0]), keep))
+            .item<bool>());
+    CHECK(array_equal(q[1], r[1]).item<bool>());
+    CHECK(array_equal(q[2], r[2]).item<bool>());
+  }
+}
+
+TEST_CASE("test qqmm of a block of zeros") {
+  // A block of zeros has scale 0, which has no E8M0 exponent (log2(0) is
+  // -inf). It gets the smallest scale, and the product is 0.
+  StreamContext sc(Device::cpu);
+  auto w = astype(
+      reshape(astype(arange(128 * 128), float32) / 16384.0f - 0.5f, {128, 128}),
+      bfloat16);
+  auto q = quantize(w, 32, 8, "mxfp8");
+  auto x = zeros({1, 128}, bfloat16);
+  auto y = qqmm(x, q[0], q[1], 32, 8, "mxfp8");
+  CHECK(array_equal(y, zeros({1, 128}, bfloat16)).item<bool>());
+}
+
 TEST_CASE("test repeat") {
   auto data = array({13, 3, 16, 6, 14, 4, 15, 5, 11, 1, 12, 2}, {3, 2, 2});
   auto repeat_axis_0 = repeat(data, 2, 0);
@@ -4953,6 +5032,25 @@ TEST_CASE("inner") {
   z = inner(eye(2), array(7.));
   expected = array({7., 0., 0., 7.}, {2, 2});
   CHECK(array_equal(z, expected).item<bool>());
+}
+
+TEST_CASE("test floor divide") {
+  // Signed integers round the quotient towards minus infinity.
+  auto x = array({4, 5, -1, -6});
+  auto y = array({-2, 3, 2, -3});
+  CHECK(array_equal(floor_divide(x, y), array({-2, 1, -1, 2})).item<bool>());
+
+  // Unsigned integers use the plain quotient.
+  auto ux = astype(array({7, 0, 5}, {3}), uint32);
+  auto uy = astype(array({2, 2, 3}, {3}), uint32);
+  auto expected = astype(array({3, 0, 1}, {3}), uint32);
+  CHECK(array_equal(floor_divide(ux, uy), expected).item<bool>());
+
+  // The dtype is kept and the result is one primitive.
+  auto out = floor_divide(astype(x, int8), astype(array(3), int8));
+  CHECK_EQ(out.dtype(), int8);
+  CHECK_EQ(std::string(out.primitive().name()), "FloorDivide");
+  CHECK(out.siblings().empty());
 }
 
 TEST_CASE("test divmod") {
@@ -7759,9 +7857,9 @@ TEST_CASE("test sdpa with strided sinks") {
     auto sc = contiguous(sink, false, cpu);
     CHECK(array_equal(
               fast::scaled_dot_product_attention(
-                  q, k, v, 0.0625f, "", std::nullopt, sink, false, cpu),
+                  q, k, v, 0.0625f, -1, "", std::nullopt, sink, false, cpu),
               fast::scaled_dot_product_attention(
-                  q, k, v, 0.0625f, "", std::nullopt, sc, false, cpu),
+                  q, k, v, 0.0625f, -1, "", std::nullopt, sc, false, cpu),
               cpu)
               .item<bool>());
   }
@@ -7828,7 +7926,7 @@ TEST_CASE("test sdpa with keys and values of different lengths") {
   auto v = zeros({1, 4, 12, 16}, float32, cpu);
   CHECK_THROWS_AS(
       fast::scaled_dot_product_attention(
-          q, k, v, 0.0625f, "", std::nullopt, std::nullopt, false, cpu),
+          q, k, v, 0.0625f, -1, "", std::nullopt, std::nullopt, false, cpu),
       std::invalid_argument);
 }
 
@@ -8176,6 +8274,13 @@ TEST_CASE("test ops and their gradients keep the caller's stream") {
     check_all(
         jvp_of(
             [&](const std::vector<array>& in) {
+              return std::vector<array>{logcumsumexp(in[0], 1, false, true, s)};
+            },
+            {a}),
+        s);
+    check_all(
+        jvp_of(
+            [&](const std::vector<array>& in) {
               return std::vector<array>{
                   softmax(in[0], std::vector<int>{-1}, false, s)};
             },
@@ -8291,4 +8396,24 @@ TEST_CASE("test complex64 remainder of a large or nan quotient") {
   auto n = complex64_t{std::nanf(""), 1.0f} % complex64_t{3.0f, 2.0f};
   CHECK(std::isnan(n.real()));
   CHECK_EQ(n.imag(), 1.0f);
+}
+
+TEST_CASE("test scatter and scan with more than 2^31 elements") {
+  // About 4.3 GB of memory: runs only with MLX_TEST_LARGE=1.
+  if (std::getenv("MLX_TEST_LARGE") == nullptr) {
+    return;
+  }
+  StreamContext sc(Device::cpu);
+  const int n = (1 << 30) + 4;
+  {
+    // One update of 2 * n elements: more than INT_MAX.
+    auto y = scatter(
+        zeros({1, 2, n}, uint8), {array({0})}, ones({1, 1, 2, n}, uint8), {0});
+    CHECK(all(equal(y, array(1, uint8))).item<bool>());
+  }
+  {
+    // A scan over a size-one axis: 2 * n rows, more than INT_MAX.
+    auto c = cumsum(ones({2, n, 1}, int8), 2);
+    CHECK(all(equal(c, array(1, int8))).item<bool>());
+  }
 }

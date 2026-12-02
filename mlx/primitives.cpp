@@ -2273,12 +2273,6 @@ std::vector<Shape> Flatten::output_shapes(const std::vector<array>& inputs) {
   return {Flatten::output_shape(inputs[0], start_axis_, end_axis_)};
 }
 
-bool FFT::is_equivalent(const Primitive& other) const {
-  const FFT& r_other = static_cast<const FFT&>(other);
-  return axes_ == r_other.axes_ && inverse_ == r_other.inverse_ &&
-      real_ == r_other.real_ && odd_out_ == r_other.odd_out_;
-}
-
 std::vector<array> Unflatten::vjp(
     const std::vector<array>&,
     const std::vector<array>& cotangents,
@@ -2312,10 +2306,34 @@ bool Unflatten::is_equivalent(const Primitive& other) const {
   return axis_ == a_other.axis_ && shape_ == a_other.shape_;
 }
 
-Shape Unflatten::output_shape(
-    const array& input,
-    int axis,
-    const Shape& shape) {
+Shape Unflatten::output_shape(const array& input, int axis, Shape shape) {
+  size_t size = 1;
+  int infer_idx = -1;
+  for (int i = 0; i < shape.size(); ++i) {
+    if (shape[i] == -1) {
+      if (infer_idx >= 0) {
+        throw std::invalid_argument(
+            "[Unflatten] Can only infer one dimension.");
+      }
+      infer_idx = i;
+    } else {
+      size *= shape[i];
+    }
+  }
+  if (size > 0 && infer_idx >= 0) {
+    shape[infer_idx] = safe_cast(input.shape(axis) / size, "unflatten");
+    size *= shape[infer_idx];
+  } else if (infer_idx >= 0) {
+    throw std::invalid_argument(
+        "[Unflatten] Cannot infer a dimension when the known size is zero.");
+  }
+  if (size != input.shape(axis)) {
+    std::ostringstream msg;
+    msg << "[Unflatten] Cannot unflatten axis " << axis << " with size "
+        << input.shape(axis) << " into shape " << shape << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
   Shape out_shape = input.shape();
   out_shape[axis] = shape[0];
   out_shape.insert(
@@ -2461,6 +2479,12 @@ std::vector<array> FFT::jvp(
   }
 }
 
+bool FFT::is_equivalent(const Primitive& other) const {
+  const FFT& r_other = static_cast<const FFT&>(other);
+  return axes_ == r_other.axes_ && inverse_ == r_other.inverse_ &&
+      real_ == r_other.real_ && odd_out_ == r_other.odd_out_;
+}
+
 std::vector<array> Floor::vjp(
     const std::vector<array>& primals,
     const std::vector<array>& cotangents,
@@ -2484,6 +2508,32 @@ std::pair<std::vector<array>, std::vector<int>> Floor::vmap(
   assert(inputs.size() == 1);
   assert(axes.size() == 1);
   return {{floor(inputs[0], stream())}, axes};
+}
+
+std::vector<array> FloorDivide::vjp(
+    const std::vector<array>& primals,
+    const std::vector<array>&,
+    const std::vector<int>& argnums,
+    const std::vector<array>&) {
+  std::vector<array> vjps;
+  for (auto arg : argnums) {
+    vjps.push_back(zeros_like(primals[arg], stream()));
+  }
+  return vjps;
+}
+
+std::vector<array> FloorDivide::jvp(
+    const std::vector<array>& primals,
+    const std::vector<array>&,
+    const std::vector<int>&) {
+  return {zeros_like(primals[0], stream())};
+}
+
+std::pair<std::vector<array>, std::vector<int>> FloorDivide::vmap(
+    const std::vector<array>& inputs,
+    const std::vector<int>& axes) {
+  auto [a, b, to_ax] = vmap_binary_op(inputs, axes, stream());
+  return {{floor_divide(a, b, stream())}, {to_ax}};
 }
 
 std::vector<array> Full::vjp(
@@ -3598,6 +3648,8 @@ std::string quantization_mode_to_string(QuantizationMode mode) {
       return "mxfp4";
     case QuantizationMode::Mxfp8:
       return "mxfp8";
+    case QuantizationMode::Fp8:
+      return "fp8";
     case QuantizationMode::Nvfp4:
     default:
       return "nvfp4";
@@ -3615,6 +3667,8 @@ QuantizationMode string_to_quantization_mode(
     return QuantizationMode::Mxfp8;
   } else if (mode == "nvfp4") {
     return QuantizationMode::Nvfp4;
+  } else if (mode == "fp8") {
+    return QuantizationMode::Fp8;
   }
   std::string msg;
   if (!tag.empty()) {
@@ -4545,6 +4599,53 @@ std::vector<array> Scan::jvp(
 
   if (reduce_type_ == Scan::Sum) {
     return {cumsum(tangents[0], axis_, reverse_, inclusive_, stream())};
+  } else if (reduce_type_ == Scan::LogAddExp) {
+    if (issubdtype(tangents[0].dtype(), complexfloating)) {
+      throw std::invalid_argument(
+          "[logcumsumexp] JVP is not supported for complex inputs.");
+    }
+    auto x = primals[0];
+    auto t = tangents[0];
+    auto y = logcumsumexp(x, axis_, reverse_, inclusive_, stream());
+
+    auto zero = zeros({1}, t.dtype(), stream());
+    auto t_min = array(finfo(t.dtype()).min, t.dtype());
+    auto log_abs_t = log(abs(t, stream()), stream());
+    auto log_t_positive =
+        where(greater(t, zero, stream()), log_abs_t, t_min, stream());
+    auto log_t_negative =
+        where(less(t, zero, stream()), log_abs_t, t_min, stream());
+
+    auto out_pos =
+        exp(subtract(
+                logcumsumexp(
+                    add(log_t_positive, x, stream()),
+                    axis_,
+                    reverse_,
+                    inclusive_,
+                    stream()),
+                y,
+                stream()),
+            stream());
+
+    auto out_neg =
+        exp(subtract(
+                logcumsumexp(
+                    add(log_t_negative, x, stream()),
+                    axis_,
+                    reverse_,
+                    inclusive_,
+                    stream()),
+                y,
+                stream()),
+            stream());
+
+    return {where(
+        isneginf(y, stream()),
+        zeros_like(y, stream()),
+        subtract(out_pos, out_neg, stream()),
+        stream())};
+
   } else {
     throw std::runtime_error(
         "JVP is not implemented for cumulative prod/min/max");
@@ -4616,24 +4717,18 @@ std::vector<array> Scatter::vjp(
           throw std::invalid_argument("");
       }
     } else if (num == primals.size() - 1) {
+      Shape slice_sizes(
+          updates.shape().end() - values.ndim(), updates.shape().end());
       switch (reduce_type_) {
         case Scatter::None:
         case Scatter::Sum: {
           // Gather the values from the cotangent
-          auto slice_sizes = cotangents[0].shape();
-          for (auto ax : axes_) {
-            slice_sizes[ax] = 1;
-          }
           vjps.push_back(
               gather(cotangents[0], indices, axes_, slice_sizes, stream()));
           break;
         }
         case Scatter::Max:
         case Scatter::Min: {
-          auto slice_sizes = cotangents[0].shape();
-          for (auto ax : axes_) {
-            slice_sizes[ax] = 1;
-          }
           auto gathered_cotan =
               gather(cotangents[0], indices, axes_, slice_sizes, stream());
           auto gathered_result =
@@ -5049,6 +5144,33 @@ std::pair<std::vector<array>, std::vector<int>> Sign::vmap(
   assert(inputs.size() == 1);
   assert(axes.size() == 1);
   return {{sign(inputs[0], stream())}, axes};
+}
+
+std::vector<array> SignBit::vjp(
+    const std::vector<array>& primals,
+    const std::vector<array>& cotangents,
+    const std::vector<int>& argnums,
+    const std::vector<array>&) {
+  assert(primals.size() == 1);
+  assert(argnums.size() == 1);
+  return {zeros_like(primals[0], stream())};
+}
+
+std::vector<array> SignBit::jvp(
+    const std::vector<array>& primals,
+    const std::vector<array>& tangents,
+    const std::vector<int>& argnums) {
+  assert(primals.size() == 1);
+  assert(argnums.size() == 1);
+  return {zeros_like(tangents[0], stream())};
+}
+
+std::pair<std::vector<array>, std::vector<int>> SignBit::vmap(
+    const std::vector<array>& inputs,
+    const std::vector<int>& axes) {
+  assert(inputs.size() == 1);
+  assert(axes.size() == 1);
+  return {{signbit(inputs[0], stream())}, axes};
 }
 
 std::vector<array> Sin::vjp(
@@ -6385,6 +6507,59 @@ std::pair<std::vector<array>, std::vector<int>> Inverse::vmap(
   auto out =
       tri_ ? linalg::tri_inv(a, upper_, stream()) : linalg::inv(a, stream());
   return {{out}, {ax}};
+}
+
+std::vector<array> LUF::vjp(
+    const std::vector<array>&,
+    const std::vector<array>& cotangents,
+    const std::vector<int>&,
+    const std::vector<array>& outputs) {
+  // Same rule as jax and PyTorch for a = l[row_idx] @ u. The g2 terms cover
+  // non-square a.
+  auto s = stream();
+  auto& lu = outputs[0];
+  auto& cotan = cotangents[0];
+  int m = lu.shape(-2);
+  int n = lu.shape(-1);
+  int k = std::min(m, n);
+
+  auto block = [&](const array& x, int r0, int r1, int c0, int c1) {
+    Shape start(x.ndim(), 0);
+    auto stop = x.shape();
+    start[x.ndim() - 2] = r0;
+    stop[x.ndim() - 2] = r1;
+    start[x.ndim() - 1] = c0;
+    stop[x.ndim() - 1] = c1;
+    return slice(x, std::move(start), std::move(stop), s);
+  };
+  auto mT = [&](const array& x) { return swapaxes(x, -1, -2, s); };
+
+  auto l =
+      add(tril(block(lu, 0, m, 0, k), -1, s), eye(m, k, 0, lu.dtype(), s), s);
+  auto u = triu(block(lu, 0, k, 0, n), 0, s);
+  auto l1 = block(l, 0, k, 0, k);
+  auto u1 = block(u, 0, k, 0, k);
+  auto g1 = block(cotan, 0, k, 0, k);
+  auto g2 = n > k ? block(cotan, 0, m, k, n) : block(cotan, k, m, 0, n);
+
+  auto phi_l = matmul(mT(l1), tril(g1, -1, s), s);
+  auto phi_u = matmul(triu(g1, 0, s), mT(u1), s);
+  if (n > k) {
+    phi_l = subtract(phi_l, matmul(g2, mT(block(u, 0, k, k, n)), s), s);
+  } else if (m > k) {
+    phi_u = subtract(phi_u, matmul(mT(block(l, k, m, 0, k)), g2, s), s);
+  }
+  auto phi = add(tril(phi_l, -1, s), triu(phi_u, 0, s), s);
+
+  auto l1_inv_t = mT(linalg::tri_inv(l1, /* upper = */ false, s));
+  auto u1_inv_t = mT(linalg::tri_inv(u1, /* upper = */ true, s));
+  auto grad = matmul(matmul(l1_inv_t, phi, s), u1_inv_t, s);
+  if (n > k) {
+    grad = concatenate({grad, matmul(l1_inv_t, g2, s)}, -1, s);
+  } else if (m > k) {
+    grad = concatenate({grad, matmul(g2, u1_inv_t, s)}, -2, s);
+  }
+  return {take_along_axis(grad, expand_dims(outputs[2], -1, s), -2, s)};
 }
 
 std::pair<std::vector<array>, std::vector<int>> View::vmap(

@@ -8,6 +8,7 @@
 #include "hwy/highway.h"
 
 #include <cstring>
+#include <functional>
 
 HWY_BEFORE_NAMESPACE();
 namespace mlx::core::simd {
@@ -244,6 +245,21 @@ MLX_HIGHWAY_BOOL_SIMD(4)
 MLX_HIGHWAY_BOOL_SIMD(8)
 MLX_HIGHWAY_BOOL_SIMD(16)
 #undef MLX_HIGHWAY_BOOL_SIMD
+
+template <typename T, int N>
+Simd<T, N> floor_divide(Simd<T, N> a, Simd<T, N> b) {
+  if constexpr (std::is_integral_v<T>) {
+    Simd<T, N> out;
+    for (int i = 0; i < N; ++i) {
+      out[i] = floor_divide(Simd<T, 1>(a[i]), Simd<T, 1>(b[i])).value;
+    }
+    return out;
+  } else if constexpr (is_complex<T>) {
+    return a / b;
+  } else {
+    return floor(divide(a, b));
+  }
+}
 
 template <typename T, int N>
 struct Simd {
@@ -972,7 +988,8 @@ inline T prod(Simd<T, N> x) {
   x.store(tmp);
   T result = 1;
   for (int i = 0; i < N; ++i) {
-    result = static_cast<T>(result * tmp[i]);
+    // A signed product can overflow: multiply in the unsigned type.
+    result = static_cast<T>(wrapping(std::multiplies<>(), result, tmp[i]));
   }
   return result;
 }

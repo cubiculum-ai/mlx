@@ -95,7 +95,8 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   std::string idx_type_name = nidx ? type_to_name(inputs[1]) : "";
 
   if (src.flags().row_contiguous && nidx == 1 && axes_[0] == 0 &&
-      inputs[1].flags().row_contiguous && slice_size == src.strides()[0]) {
+      slice_sizes_[0] == 1 && inputs[1].flags().row_contiguous &&
+      slice_size == src.strides()[0]) {
     int work_per_thread = (slice_size > 8 && src.dtype().size() < 4) ? 2 : 1;
     auto& indices = inputs[1];
     std::string kernel_name = fmt::format(
@@ -658,10 +659,6 @@ void MaskedScatter::eval_gpu(const std::vector<array>& inputs, array& out) {
   array mask_flat = (mask.ndim() == 1)
       ? reshape_in_eval(mask, {mask.shape(0), 1}, s)
       : flatten_in_eval(mask, 1, -1, s);
-  if (mask_flat.data<void>() != mask.data<void>()) {
-    compute_encoder.add_temporary(mask_flat);
-  }
-
   if (!mask_flat.flags().row_contiguous) {
     mask_flat = contiguous_copy_gpu(mask_flat, s);
     compute_encoder.add_temporary(mask_flat);

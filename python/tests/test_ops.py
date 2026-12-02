@@ -429,9 +429,33 @@ class TestOps(mlx_tests.MLXTestCase):
                     np.array(b, dtype=np_int_float_dtypes[kind]),
                 )
                 self.assertEqual(result.tolist(), expected.tolist())
+                self.assertEqual(result.dtype, dtype)
 
                 result = mx.array(a, dtype=dtype) // mx.array(b, dtype=dtype)
                 self.assertEqual(result.tolist(), expected.tolist())
+
+        # Unsigned integers use the plain quotient.
+        ua = [7, 0, 5]
+        ub = [2, 2, 3]
+
+        mx_uint_dtypes = mx.__array_namespace_info__().dtypes(
+            kind=("unsigned integer",)
+        )
+        np_uint_dtypes = np.__array_namespace_info__().dtypes(
+            kind=("unsigned integer",)
+        )
+
+        for kind, dtype in mx_uint_dtypes.items():
+            with self.subTest(dtype=dtype):
+                result = mx.floor_divide(
+                    mx.array(ua, dtype=dtype), mx.array(ub, dtype=dtype)
+                )
+                expected = np.floor_divide(
+                    np.array(ua, dtype=np_uint_dtypes[kind]),
+                    np.array(ub, dtype=np_uint_dtypes[kind]),
+                )
+                self.assertEqual(result.tolist(), expected.tolist())
+                self.assertEqual(result.dtype, dtype)
 
     def test_remainder(self):
         # Complex is not supported and has to say so rather than quietly
@@ -1178,6 +1202,15 @@ class TestOps(mlx_tests.MLXTestCase):
         expected = c / np.abs(c)
         self.assertTrue(np.allclose(result, expected))
 
+    def test_signbit(self):
+        a = mx.array([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, -np.nan])
+        result = mx.signbit(a)
+        self.assertEqual(result.dtype, mx.bool_)
+        self.assertTrue(np.array_equal(result, np.signbit(a)))
+
+        with self.assertRaisesRegex(ValueError, "complex"):
+            mx.signbit(mx.array(1, dtype=mx.complex64))
+
     def test_logical_not(self):
         a = mx.array([-1.0, 1.0, 0.0, 1.0, -2.0, 3.0])
         result = mx.logical_not(a)
@@ -1328,6 +1361,12 @@ class TestOps(mlx_tests.MLXTestCase):
         x = np.array([-10, -1, -0.5, 0, 0.5, 1, 3, 10], dtype=np.float32)
         expected = np.expm1(x.astype(np.float64))
         result = mx.expm1(mx.array(x))
+        np.testing.assert_allclose(result, expected, rtol=2e-7, atol=0)
+
+    def test_exp_argument_reduction(self):
+        x = np.linspace(-87, 87, 10001, dtype=np.float32)
+        expected = np.exp(x.astype(np.float64))
+        result = mx.exp(mx.array(x))
         np.testing.assert_allclose(result, expected, rtol=2e-7, atol=0)
 
     def test_erf(self):
@@ -1583,15 +1622,15 @@ class TestOps(mlx_tests.MLXTestCase):
 
     def test_take(self):
         # Shape: 4 x 3 x 2
-        l = [
+        values = [
             [[1, 3], [-2, -2], [-3, -2]],
             [[2, 4], [-3, 2], [-4, -2]],
             [[2, 3], [2, 4], [2, 1]],
             [[1, -5], [3, -1], [2, 3]],
         ]
 
-        a = mx.array(l)
-        a_npy = np.array(l)
+        a = mx.array(values)
+        a_npy = np.array(values)
 
         indices = [0, -1]
         flatten_take = mx.take(a, mx.array(indices)).tolist()
@@ -1675,7 +1714,7 @@ class TestOps(mlx_tests.MLXTestCase):
         idx_mlx = mx.array(idx_np)
 
         for ax in [None, 0, 1, 2]:
-            if ax == None:
+            if ax is None:
                 shape = [-1]
             else:
                 shape = [2] * 3
@@ -1756,7 +1795,7 @@ class TestOps(mlx_tests.MLXTestCase):
             a_np = np.arange(16).reshape(2, 2, 4).astype(np.int32)
             a_mlx = mx.array(a_np)
 
-            if ax == None:
+            if ax is None:
                 idx_np = np.random.permutation(a_np.size)
                 values_np = np.random.randint(low=0, high=100, size=(16,))
             else:
@@ -2274,8 +2313,12 @@ class TestOps(mlx_tests.MLXTestCase):
                     y_ = mx.array(x_)
                     op_ = op
 
-                    np_vjp = lambda x: np_vjp_funcs[op_](primal_np, x)
-                    mx_vjp = lambda x: mx.vjp(getattr(mx, op_), [primal_mx], [x])[1][0]
+                    def np_vjp(x):
+                        return np_vjp_funcs[op_](primal_np, x)
+
+                    def mx_vjp(x):
+                        return mx.vjp(getattr(mx, op_), [primal_mx], [x])[1][0]
+
                     test_ops(np_vjp, mx_vjp, x_, y_, 1e-5, 1e-5)
 
                 with self.subTest(op="arc" + op):
@@ -2293,8 +2336,12 @@ class TestOps(mlx_tests.MLXTestCase):
                     y_ = mx.array(x_)
                     op_ = "arc" + op
 
-                    np_vjp = lambda x: np_vjp_funcs[op_](primal_np, x)
-                    mx_vjp = lambda x: mx.vjp(getattr(mx, op_), [primal_mx], [x])[1][0]
+                    def np_vjp(x):
+                        return np_vjp_funcs[op_](primal_np, x)
+
+                    def mx_vjp(x):
+                        return mx.vjp(getattr(mx, op_), [primal_mx], [x])[1][0]
+
                     test_ops(np_vjp, mx_vjp, x_, y_, 1e-5, 1e-5)
 
     def test_binary_ops(self):
@@ -2603,7 +2650,9 @@ class TestOps(mlx_tests.MLXTestCase):
         # Test grads
         a_fwd = mx.array(np.random.rand(16, 16).astype(np.float32))
         a_bwd = mx.ones((22, 22))
-        f = lambda x: mx.pad(x, ((4, 2), (2, 4)))
+
+        def f(x):
+            return mx.pad(x, ((4, 2), (2, 4)))
 
         _, df = mx.vjp(f, [a_fwd], [a_bwd])
         self.assertTrue(mx.allclose(a_bwd[4:-2, 2:-4], df[0]).item())
@@ -2912,6 +2961,22 @@ class TestOps(mlx_tests.MLXTestCase):
         a = mx.array(a_np)[::2]
         self.assertTrue(np.array_equal(mx.cumsum(a), np.cumsum(a_np[::2])))
 
+    def test_exclusive_scan_in_place(self):
+        # Non-contiguous inputs are scanned in place, over more than one block.
+        for shape, axis in (((2, 10000), 1), ((34, 16), 0)):
+            for dtype in (np.float32, np.int64):
+                a_np = np.random.randint(-5, 6, shape).astype(dtype)
+                a = mx.array(a_np)[:, ::2]
+                a_np = a_np[:, ::2]
+                for reverse in (False, True):
+                    with self.subTest(shape=shape, dtype=dtype, reverse=reverse):
+                        out = mx.cumsum(a, axis=axis, reverse=reverse, inclusive=False)
+                        x = np.flip(a_np, axis) if reverse else a_np
+                        expected = np.cumsum(x, axis) - x
+                        if reverse:
+                            expected = np.flip(expected, axis)
+                        self.assertTrue(np.array_equal(out, expected))
+
     def test_scans_complex_exclusive(self):
         a = mx.array([-3 + 1j, -1 + 2j, -4 + 0j, 0 + 5j, 2 - 1j])
         for op in ("cummax", "cummin", "logcumsumexp"):
@@ -3002,6 +3067,17 @@ class TestOps(mlx_tests.MLXTestCase):
 
         with self.assertRaises(IndexError):
             mx.diff(a, axis=1)
+
+        pre = mx.array([[9], [8]])
+        app = mx.array([[1, 2], [3, 4]])
+        out = mx.diff(m, axis=1, n=2, prepend=pre, append=app)
+        expected = np.diff(
+            np.array(m), axis=1, n=2, prepend=np.array(pre), append=np.array(app)
+        )
+        self.assertEqual(out.tolist(), expected.tolist())
+
+        with self.assertRaises(ValueError):
+            mx.diff(m, axis=1, prepend=mx.zeros((3, 1)))
 
     def test_squeeze_expand(self):
         a = mx.zeros((2, 1, 2, 1))
@@ -3396,10 +3472,267 @@ class TestOps(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.searchsorted(mx.array([1.0, 2.0]), mx.array([1.0]), side="middle")
 
-    @unittest.skipIf(
-        os.getenv("LOW_MEMORY", None) is not None,
-        "This test requires a lot of memory",
-    )
+    def test_unique(self):
+        def expect(out, want):
+            self.assertTrue(mx.array_equal(out, mx.array(want)), f"got {out}")
+
+        a = mx.array([2, 1, 2, 3, 1])  # three unique values
+        b = mx.array([[3, 1, 3], [2, 1, 4]])  # four unique values when flat
+
+        # size is required and cannot be negative
+        with self.assertRaises(TypeError):
+            mx.unique(a)
+        with self.assertRaises(ValueError):
+            mx.unique(a, -1)
+
+        # size decides whether the output is exact, padded or truncated, and a
+        # truncated output keeps the smallest unique values
+        expect(mx.unique(a, 3), [1, 2, 3])
+        expect(mx.unique(a, 5), [1, 2, 3, 1, 1])
+        expect(mx.unique(a, 2), [1, 2])
+        self.assertEqual(mx.unique(a, 3).dtype, a.dtype)
+
+        # only the requested extras come back, ordered values, inverse, counts
+        self.assertEqual(len(mx.unique(a, 3, return_inverse=True)), 2)
+        self.assertEqual(len(mx.unique(a, 3, return_counts=True)), 2)
+        values, inverse, counts = mx.unique(
+            a, 4, return_inverse=True, return_counts=True, fill_value=0
+        )
+        expect(values, [1, 2, 3, 0])
+        expect(inverse, [1, 0, 1, 2, 0])
+        expect(counts, [2, 2, 1, 0])
+        self.assertEqual(inverse.dtype, mx.uint32)
+        self.assertEqual(counts.dtype, mx.int32)
+
+        # return_index gives the first occurrence of each unique element in the
+        # flattened input, and pads with the index of the smallest one
+        expect(mx.unique(a, 3, return_index=True)[1], [1, 0, 3])
+        expect(mx.unique(a, 5, return_index=True)[1], [1, 0, 3, 1, 1])
+        expect(mx.unique(a, 2, return_index=True)[1], [1, 0])
+        # the fill value applies to the values, never to the indices
+        expect(mx.unique(a, 5, return_index=True, fill_value=99)[1], [1, 0, 3, 1, 1])
+        # the sort is stable, so a leading duplicate wins
+        expect(mx.unique(mx.array([5, 1, 5, 1]), 4, return_index=True)[1], [1, 0, 1, 1])
+        # the index refers to the flattened input
+        expect(mx.unique(b, 4, return_index=True)[1], [1, 3, 0, 5])
+
+        # all four outputs at once, in the order values, index, inverse, counts
+        values, index, inverse, counts = mx.unique(
+            a, 4, return_index=True, return_inverse=True, return_counts=True
+        )
+        expect(values, [1, 2, 3, 1])
+        expect(index, [1, 0, 3, 1])
+        expect(inverse, [1, 0, 1, 2, 0])
+        expect(counts, [2, 2, 1, 0])
+        self.assertEqual(index.dtype, mx.uint32)
+        self.assertEqual(len(mx.unique(a, 3, return_index=True)), 2)
+
+        # the fill value defaults to the smallest unique element, and any one
+        # element array works whatever its rank
+        expect(mx.unique(a, 5, fill_value=None), [1, 2, 3, 1, 1])
+        expect(mx.unique(a, 7, fill_value=-1), [1, 2, 3, -1, -1, -1, -1])
+        for fv in (7, mx.array(7), mx.array([7]), mx.array([[7]])):
+            expect(mx.unique(a, 4, fill_value=fv), [1, 2, 3, 7])
+        with self.assertRaises(ValueError):
+            mx.unique(a, 3, fill_value=mx.array([1, 2]))
+
+        # floats, including negatives and a repeated zero, and a fill value
+        # cast to the input dtype
+        f = mx.array([0.0, -1.5, 2.25, -1.5, 0.0], mx.float32)
+        expect(mx.unique(f, 3), [-1.5, 0.0, 2.25])
+        self.assertEqual(mx.unique(f, 4, fill_value=1).dtype, mx.float32)
+
+        # padding counts are zero, so counts sum to a.size unless the output
+        # was truncated, and their non zero entries count the unique values
+        for size in (3, 4, 5, 7):
+            self.assertEqual(
+                mx.sum(mx.unique(a, size, return_counts=True)[1]).item(), a.size
+            )
+        for size in (1, 2):
+            self.assertLess(
+                mx.sum(mx.unique(a, size, return_counts=True)[1]).item(), a.size
+            )
+        self.assertEqual(
+            mx.sum(mx.unique(a, a.size, return_counts=True)[1] > 0).item(), 3
+        )
+        expect(mx.unique(a, 2, return_counts=True)[1], [2, 2])
+
+        # the inverse has the shape of the input and indexes into the output,
+        # so values[inverse] rebuilds the input when nothing was truncated
+        values, inverse = mx.unique(b, 4, return_inverse=True)
+        expect(values, [1, 2, 3, 4])
+        self.assertEqual(inverse.shape, b.shape)
+        expect(values[inverse], [[3, 1, 3], [2, 1, 4]])
+
+        # truncation clamps the inverse to keep it in range, so a dropped value
+        # comes back as the largest kept one instead of reading past the output
+        values, inverse = mx.unique(a, 2, return_inverse=True)
+        self.assertTrue(bool(mx.all(inverse < values.size)))
+        expect(values[inverse], [2, 1, 2, 2, 1])
+
+        # a size of zero leaves no index to clamp to, the only case where the
+        # reconstruction is not a valid array
+        for x in (a, mx.zeros((2, 3), mx.int32), mx.array(5)):
+            values, inverse = mx.unique(x, 0, return_inverse=True)
+            self.assertEqual(values.size, 0)
+            self.assertTrue(mx.array_equal(inverse, mx.zeros(x.shape, mx.uint32)))
+            with self.assertRaises(ValueError):
+                mx.eval(values[inverse])
+
+        # a 0-d input is flattened like any other
+        values, inverse = mx.unique(mx.array(5), 1, return_inverse=True)
+        expect(values, [5])
+        self.assertEqual(inverse.shape, ())
+
+        # an empty input needs a fill value if size > 0
+        e = mx.array([], mx.float32)
+        values, inverse, counts = mx.unique(
+            e, 0, return_inverse=True, return_counts=True
+        )
+        self.assertEqual(values.dtype, mx.float32)
+        self.assertEqual((values.shape, inverse.shape, counts.shape), ((0,),) * 3)
+        with self.assertRaises(ValueError):
+            mx.unique(e, 3)
+        # the reconstruction stays valid even with size 0
+        for size, want in ((0, []), (3, [7.0, 7.0, 7.0])):
+            values, inverse = mx.unique(e, size, return_inverse=True, fill_value=7)
+            expect(values, want)
+            rebuilt = values[inverse]
+            mx.eval(rebuilt)
+            self.assertEqual(rebuilt.shape, (0,))
+
+        # every element identical, and every element distinct
+        values, counts = mx.unique(mx.full((7,), 4, mx.int32), 7, return_counts=True)
+        expect(values, [4] * 7)
+        expect(counts, [7] + [0] * 6)
+        expect(mx.unique(mx.arange(6), 6), [0, 1, 2, 3, 4, 5])
+
+        # check 64 bit types work
+        for dtype in (mx.int64, mx.uint64, mx.complex64):
+            with self.subTest(dtype=dtype):
+                values, inverse, counts = mx.unique(
+                    mx.array([3, 1, 2, 1], dtype),
+                    4,
+                    return_inverse=True,
+                    return_counts=True,
+                )
+                self.assertEqual(values.dtype, dtype)
+                self.assertTrue(mx.array_equal(values, mx.array([1, 2, 3, 1], dtype)))
+                expect(inverse, [2, 0, 1, 0])
+                expect(counts, [2, 1, 1, 0])
+        # in particular the int64 numpy hands over by default
+        expect(mx.unique(mx.array(np.arange(5)), 5), [0, 1, 2, 3, 4])
+
+        # bool only works on the cpu stream, the metal sort has no bool kernel
+        values, inverse, counts = mx.unique(
+            mx.array([True, False, True]),
+            2,
+            return_inverse=True,
+            return_counts=True,
+            stream=mx.cpu,
+        )
+        expect(values, [False, True])
+        expect(inverse, [1, 0, 1])
+        expect(counts, [1, 2])
+
+        # NaN sorts last and never equals itself, so each one is kept, and none
+        # is ever picked as the default fill even though mx.min would return it
+        nan = float("nan")
+        values = mx.unique(mx.array([1.0, nan, 2.0, nan], mx.float32), 4)
+        expect(values[:2], [1.0, 2.0])
+        self.assertTrue(bool(mx.all(mx.isnan(values[2:]))))
+        values = mx.unique(mx.array([3.0, 1.0, nan, 2.0], mx.float32), 6)
+        expect(values[:3], [1.0, 2.0, 3.0])
+        self.assertTrue(bool(mx.isnan(values[3])))
+        expect(values[4:], [1.0, 1.0])
+        # with nothing but NaN there is no other element to fall back on, so
+        # the default fill is NaN as well
+        values = mx.unique(mx.array([nan, nan], mx.float32), 5)
+        self.assertTrue(bool(mx.all(mx.isnan(values))))
+
+        # the gradient credits the first occurrence of each unique value, and
+        # padding routes to that same element
+        for size, data, want in (
+            (3, [3.0, 1.0, 2.0, 1.0], [1.0, 1.0, 1.0, 0.0]),
+            (4, [3.0, 1.0, 2.0, 1.0], [1.0, 2.0, 1.0, 0.0]),
+            (2, [1.0, 1.0, 2.0], [1.0, 0.0, 1.0]),
+        ):
+            with self.subTest(size=size, data=data):
+                grad = mx.grad(lambda x: mx.sum(mx.unique(x, size)))(mx.array(data))
+                expect(grad, want)
+
+        # the output shape does not depend on the values, so this composes with
+        # the function transforms
+        self.assertTrue(
+            mx.array_equal(mx.compile(lambda x: mx.unique(x, 3))(a), mx.unique(a, 3))
+        )
+
+        # every optional output and a fill value have to survive compilation too
+        def all_outputs(x):
+            return mx.unique(
+                x,
+                5,
+                return_index=True,
+                return_inverse=True,
+                return_counts=True,
+                fill_value=-1,
+            )
+
+        for got, want in zip(mx.compile(all_outputs)(a), all_outputs(a)):
+            self.assertTrue(mx.array_equal(got, want))
+            self.assertEqual(got.dtype, want.dtype)
+        # the batch rows must have different unique sets, otherwise broadcasting
+        # one row over the batch would pass
+        rows = mx.array([[2, 1, 2, 3, 1], [7, 7, 5, 5, 9]])
+        values, inverse, counts = mx.vmap(
+            lambda x: mx.unique(x, 3, return_inverse=True, return_counts=True)
+        )(rows)
+        expect(values, [[1, 2, 3], [5, 7, 9]])
+        expect(inverse, [[1, 0, 1, 2, 0], [1, 1, 0, 0, 2]])
+        expect(counts, [[2, 2, 1], [2, 2, 1]])
+
+        # compare against numpy on random inputs
+        rng = np.random.RandomState(0)
+        for n in (1, 2, 17, 1000, 5000):
+            with self.subTest(n=n):
+                a_np = rng.randint(-20, 20, size=n).astype(np.int32)
+                a_mx = mx.array(a_np)
+                v_np, i_np, c_np = np.unique(
+                    a_np, return_inverse=True, return_counts=True
+                )
+                values, inverse, counts = mx.unique(
+                    a_mx, len(v_np), return_inverse=True, return_counts=True
+                )
+                self.assertTrue(np.array_equal(np.array(values), v_np))
+                self.assertTrue(
+                    np.array_equal(np.array(inverse).reshape(-1), i_np.reshape(-1))
+                )
+                self.assertTrue(np.array_equal(np.array(counts), c_np))
+                self.assertTrue(mx.array_equal(values[inverse], a_mx))
+                # a padded output holds the same values up front
+                padded, pad_counts = mx.unique(a_mx, n, return_counts=True)
+                self.assertEqual(padded.shape, (n,))
+                self.assertTrue(np.array_equal(np.array(padded)[: len(v_np)], v_np))
+                self.assertEqual(mx.sum(pad_counts > 0).item(), len(v_np))
+
+        # non contiguous inputs are flattened over their logical elements,
+        # broadcast multiplicity included, not over their backing memory
+        base_np = rng.randint(0, 5, size=(4, 6)).astype(np.int32)
+        base = mx.array(base_np)
+        for v_mx, v_np in (
+            (base.T, base_np.T),
+            (base[::2], base_np[::2]),
+            (base[::-1], base_np[::-1]),
+            (base[:, ::-1], base_np[:, ::-1]),
+            (mx.broadcast_to(base[0], (3, 6)), np.broadcast_to(base_np[0], (3, 6))),
+        ):
+            want = np.unique(v_np)
+            values, inverse = mx.unique(v_mx, len(want), return_inverse=True)
+            self.assertTrue(np.array_equal(np.array(values), want))
+            # the inverse follows the shape of the view, not of its backing array
+            self.assertEqual(inverse.shape, v_mx.shape)
+            self.assertTrue(np.array_equal(np.array(values[inverse]), v_np))
+
     def test_large_binary(self):
         a = mx.ones([1000, 2147484], mx.int8)
         b = mx.ones([2147484], mx.int8)
@@ -4275,6 +4608,21 @@ class TestOps(mlx_tests.MLXTestCase):
                     mx.eval(y_nd)
                     self.assertLess(mx.abs(y_cpu - y_nd).max().item(), 1e-5)
 
+    @unittest.skipIf(not mx.metal.is_available(), "Metal only")
+    def test_hadamard_half_precision(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("requires GPU")
+
+        # A transform in one kernel must round only once, as float32 does
+        sizes = [2**k for k in range(1, 14)] + [12, 20, 28]
+        tests = product(sizes, (mx.float16, mx.bfloat16), (None, 0.25))
+        for n, dtype, scale in tests:
+            with self.subTest(n=n, dtype=dtype, scale=scale):
+                x = mx.random.normal((3, 5, n), key=mx.random.key(n)).astype(dtype)
+                y = mx.hadamard_transform(x, scale=scale)
+                y_f32 = mx.hadamard_transform(x.astype(mx.float32), scale=scale)
+                self.assertTrue(mx.array_equal(y, y_f32.astype(dtype)))
+
     def test_hadamard_grad_vmap(self):
         np.random.seed(4)
 
@@ -4401,7 +4749,9 @@ class TestOps(mlx_tests.MLXTestCase):
         self.assertEqual(b.shape, ())
         self.assertEqual(b.dtype, mx.float32)
 
-        a, b = mx.broadcast_arrays(mx.zeros((3, 1, 2)), mx.zeros((4, 1)))
+        out = mx.broadcast_arrays(mx.zeros((3, 1, 2)), mx.zeros((4, 1)))
+        self.assertIsInstance(out, tuple)
+        a, b = out
         self.assertEqual(a.shape, (3, 4, 2))
         self.assertEqual(b.shape, (3, 4, 2))
 
@@ -4605,6 +4955,7 @@ class TestOps(mlx_tests.MLXTestCase):
         self.assertEqual(mx.broadcast_shapes((2, 3)), (2, 3))
 
         # Empty shapes
+        self.assertEqual(mx.broadcast_shapes(), ())
         self.assertEqual(mx.broadcast_shapes((), ()), ())
         self.assertEqual(mx.broadcast_shapes((), (1,)), (1,))
         self.assertEqual(mx.broadcast_shapes((1,), ()), (1,))
@@ -4621,8 +4972,27 @@ class TestOps(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.broadcast_shapes((2, 3, 4), (2, 5, 4))
 
-        with self.assertRaises(ValueError):
-            mx.broadcast_shapes()
+    def test_sort_transposed(self):
+        # The sorted axis can keep the smallest or largest stride while the
+        # axes that are not sorted are no longer a row major block, which is
+        # what the contiguous kernel's row enumeration assumes.
+        np.random.seed(0)
+        for shape in [(3, 4, 8), (2, 1, 6), (2, 3, 4, 2), (2, 1, 3, 4)]:
+            a_np = np.random.uniform(0, 100, size=shape).astype(np.float32)
+            a_mx = mx.array(a_np)
+            for perm in permutations(range(len(shape))):
+                b_np = np.transpose(a_np, perm)
+                b_mx = mx.transpose(a_mx, perm)
+                for axis in range(len(shape)):
+                    with self.subTest(shape=shape, perm=perm, axis=axis):
+                        s_np = np.sort(b_np, axis=axis)
+                        self.assertTrue(np.array_equal(s_np, mx.sort(b_mx, axis=axis)))
+                        idx = np.array(mx.argsort(b_mx, axis=axis))
+                        self.assertTrue(
+                            np.array_equal(
+                                s_np, np.take_along_axis(b_np, idx, axis=axis)
+                            )
+                        )
 
     def test_sort_nan(self):
         for dtype in [mx.float32, mx.float16, mx.bfloat16]:

@@ -1,5 +1,5 @@
-import os
 import unittest
+from itertools import product
 
 import mlx.core as mx
 import mlx_tests
@@ -9,7 +9,7 @@ try:
     import torch
 
     has_torch = True
-except ImportError as e:
+except ImportError:
     has_torch = False
 
 
@@ -78,7 +78,7 @@ def gated_delta_oracle(
     return o, h
 
 
-def runner(dims, stream=mx.gpu, reference=True, vectorized_g=False):
+def runner(dims, stream=None, reference=True, vectorized_g=False):
     B, Hk, Hv, T, Dk, Dv = dims
 
     assert Hv % Hk == 0
@@ -124,7 +124,8 @@ def runner(dims, stream=mx.gpu, reference=True, vectorized_g=False):
         out_ref = mx.array(out_on)
         hf_ref = mx.array(hf_on)
     else:
-        # use fallback for tests once fallback is validated by setting a mask instead of using the cpu
+        # use fallback for tests once fallback is validated by setting a mask instead of
+        # using the cpu
         mask = mx.ones((B, T))
 
         out_ref, hf_ref = mx.fast.gated_delta_update(
@@ -146,16 +147,18 @@ def runner(dims, stream=mx.gpu, reference=True, vectorized_g=False):
 
 
 class TestGatedDelta(mlx_tests.MLXTestCase):
+    # B, Hk, Hv, T, Dk, Dv
     base_dims = (1, 32, 32, 1, 128, 128)
     unaligned_dims = (1, 32, 32, 33, 128, 128)
     big_batch_dims = (128, 32, 32, 16, 128, 128)
     large_t_dims = (2, 32, 32, 1111, 128, 128)
     diff_heads = (1, 16, 32, 33, 128, 128)
     diff_heads2 = (1, 16, 48, 33, 128, 128)
-    unsupported_heads1 = (1, 8, 32, 33, 128, 128)
-    unsupported_heads2 = (1, 24, 48, 33, 128, 128)
 
-    fallback_dims = [unsupported_heads1, unsupported_heads2]
+    fallback_dims = [
+        (1, 8, 32, 33, 128, 128),
+        (1, 24, 48, 33, 128, 128),
+    ]
     gpu_dims = [
         base_dims,
         unaligned_dims,
@@ -164,79 +167,62 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
         diff_heads2,
         large_t_dims,
     ]
+    vjp_dims = [base_dims, unaligned_dims, diff_heads, diff_heads2]
 
     @unittest.skipIf(not has_torch, "requires Torch")
     def test_gated_delta_fallback(self):
         for dims in self.fallback_dims:
             (out, hf), (out_ref, hf_ref) = runner(dims, mx.cpu)
-            msg = f"Failed on Dimensions: {dims}"
-            self.assertTrue(
-                mx.allclose(out_ref, out, atol=1e-4, rtol=1e-4), msg="Out " + msg
-            )
-            self.assertTrue(
-                mx.allclose(hf_ref, hf, atol=1e-4, rtol=1e-4), msg="State " + msg
-            )
+            self.assertEqualArray(out_ref, out, atol=1e-4, rtol=1e-4)
+            self.assertEqualArray(hf_ref, hf, atol=1e-4, rtol=1e-4)
 
     def test_gated_delta_fallback_masked(self):
-        for dims in self.fallback_dims:
+        for B, Hk, Hv, T, Dk, Dv in self.fallback_dims:
+            with self.subTest(B=B, Hk=Hk, Hv=Hv, T=T, Dk=Dk, Dv=Dv):
+                q = mx.random.normal(shape=(B, T, Hk, Dk))
+                k = mx.random.normal(shape=(B, T, Hk, Dk))
+                k = k / (mx.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)
+                v = mx.random.normal(shape=(B, T, Hv, Dv))
+                g = mx.random.uniform(shape=(B, T, Hv))
+                b = mx.sigmoid(mx.random.normal(shape=(B, T, Hv)))
+                h0 = mx.random.normal((B, Hv, Dv, Dk), dtype=mx.float32)
 
-            B, Hk, Hv, T, Dk, Dv = dims
+                # make a mask
+                lengths = mx.random.randint(1, T + 1, shape=(B,))
+                mask = mx.arange(T)[None, :] < lengths[:, None]
+                # mask one input in python
+                mask_float = mask.astype(q.dtype)
+                km = k * mask_float[..., None, None]
+                vm = v * mask_float[..., None, None]
+                qm = q * mask_float[..., None, None]
+                bm = b * mask_float[..., None]
+                gm = mx.where(mask[..., None], g, 1.0)
 
-            q = mx.random.normal(shape=(B, T, Hk, Dk))
-            k = mx.random.normal(shape=(B, T, Hk, Dk))
-            k = k / (mx.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)
-            v = mx.random.normal(shape=(B, T, Hv, Dv))
-            g = mx.random.uniform(shape=(B, T, Hv))
-            b = mx.sigmoid(mx.random.normal(shape=(B, T, Hv)))
-            h0 = mx.random.normal((B, Hv, Dv, Dk), dtype=mx.float32)
-
-            # make a mask
-            lengths = mx.random.randint(1, T + 1, shape=(B,))
-            mask = mx.arange(T)[None, :] < lengths[:, None]
-            # mask one input in python
-            mask_float = mask.astype(q.dtype)
-            km = k * mask_float[..., None, None]
-            vm = v * mask_float[..., None, None]
-            qm = q * mask_float[..., None, None]
-            bm = b * mask_float[..., None]
-            gm = mx.where(mask[..., None], g, 1.0)
-
-            out_ref, hf_ref = mx.fast.gated_delta_update(
-                qm,
-                km,
-                vm,
-                gm,
-                bm,
-                initial_state=h0,
-            )
-
-            mx.eval(out_ref, hf_ref)
-            out, hf = mx.fast.gated_delta_update(
-                q,
-                k,
-                v,
-                g,
-                b,
-                initial_state=h0,
-                mask=mask,
-            )
-            mx.eval(out, hf)
-
-            msg = f"Failed on Dimensions: {dims}"
-            self.assertTrue(
-                mx.allclose(out_ref, out, atol=1e-4, rtol=1e-4), msg="Out " + msg
-            )
-            self.assertTrue(
-                mx.allclose(hf_ref, hf, atol=1e-4, rtol=1e-4), msg="State " + msg
-            )
+                out_ref, hf_ref = mx.fast.gated_delta_update(
+                    qm,
+                    km,
+                    vm,
+                    gm,
+                    bm,
+                    initial_state=h0,
+                    mask=mx.ones_like(mask),
+                )
+                out, hf = mx.fast.gated_delta_update(
+                    q,
+                    k,
+                    v,
+                    g,
+                    b,
+                    initial_state=h0,
+                    mask=mask,
+                )
+                self.assertEqualArray(out_ref, out, atol=1e-4, rtol=1e-4)
+                self.assertEqualArray(hf_ref, hf, atol=1e-4, rtol=1e-4)
 
     def test_gated_delta_dtypes(self):
-        dtypes = [mx.bfloat16, mx.float32]
-        for dtype in dtypes:
-            for dims in [self.base_dims]:
-
-                B, Hk, Hv, T, Dk, Dv = dims
-
+        for dtype, dims in product([mx.bfloat16, mx.float32], [self.base_dims]):
+            B, Hk, Hv, T, Dk, Dv = dims
+            with self.subTest(B=B, Hk=Hk, Hv=Hv, T=T, Dk=Dk, Dv=Dv):
                 q = mx.random.normal(shape=(B, T, Hk, Dk), dtype=dtype)
                 k = mx.random.normal(shape=(B, T, Hk, Dk), dtype=dtype)
                 k = k / (mx.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)
@@ -246,23 +232,31 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
                 h0 = mx.random.normal((B, Hv, Dv, Dk), dtype=mx.float32)
 
                 out, hf = mx.fast.gated_delta_update(q, k, v, g, b, initial_state=h0)
+                self.assertTrue(dtype == out.dtype)
+                self.assertTrue(hf.dtype == mx.float32)
 
-                msg = f"Output dtype mismatch on Dimensions: {dims}"
-                self.assertTrue(dtype == out.dtype, msg="Out " + msg)
-                self.assertTrue(hf.dtype == mx.float32, msg="State " + msg)
-
-    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_gated_delta_sequential(self):
-        os.environ["GATED_DELTA_CHUNK"] = "0"
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        with mx.config.scoped_update(MLX_GATED_DELTA_CHUNK=0):
+            for dims in self.gpu_dims:
+                B, Hk, Hv, T, Dk, Dv = dims
+                with self.subTest(B=B, Hk=Hk, Hv=Hv, T=T, Dk=Dk, Dv=Dv):
+                    (out, hf), (out_ref, hf_ref) = runner(dims, reference=False)
+                    self.assertEqualArray(out_ref, out, atol=1e-4, rtol=1e-4)
+                    self.assertEqualArray(hf_ref, hf, atol=1e-4, rtol=1e-4)
+
+    def test_gated_delta_vectorized_g(self):
         for dims in self.gpu_dims:
-            (out, hf), (out_ref, hf_ref) = runner(dims, reference=False)
-            msg = f"Failed on Dimensions: {dims}"
-            self.assertTrue(
-                mx.allclose(out_ref, out, atol=1e-4, rtol=1e-4), msg="Out " + msg
-            )
-            self.assertTrue(
-                mx.allclose(hf_ref, hf, atol=1e-4, rtol=1e-4), msg="State " + msg
-            )
+            B, Hk, Hv, T, Dk, Dv = dims
+            with self.subTest(B=B, Hk=Hk, Hv=Hv, T=T, Dk=Dk, Dv=Dv):
+                (out, hf), (out_ref, hf_ref) = runner(
+                    dims, reference=has_torch, vectorized_g=True
+                )
+                mx.eval(out, hf, out_ref, hf_ref)
+                tol = 1e-4 if not mx.cuda.is_available() else 3e-2
+                self.assertEqualArray(out_ref, out, atol=tol, rtol=tol)
+                self.assertEqualArray(hf_ref, hf, atol=tol, rtol=tol)
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_gated_delta_vectorized_g(self):
@@ -277,29 +271,85 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_gated_delta_simdgroup(self):
-        os.environ["GATED_DELTA_CHUNK"] = "8"
-        for dims in self.gpu_dims:
-            (out, hf), (out_ref, hf_ref) = runner(dims, reference=False)
-            msg = f"Failed on Dimensions: {dims}"
-            self.assertTrue(
-                mx.allclose(out_ref, out, atol=1e-4, rtol=1e-4), msg="Out " + msg
-            )
-            self.assertTrue(
-                mx.allclose(hf_ref, hf, atol=1e-4, rtol=1e-4), msg="State " + msg
-            )
+        with mx.config.scoped_update(MLX_GATED_DELTA_CHUNK=8):
+            for dims in self.gpu_dims:
+                B, Hk, Hv, T, Dk, Dv = dims
+                with self.subTest(B=B, Hk=Hk, Hv=Hv, T=T, Dk=Dk, Dv=Dv):
+                    (out, hf), (out_ref, hf_ref) = runner(dims, reference=False)
+                    tol = 1e-4 if not mx.cuda.is_available() else 3e-2
+                    self.assertEqualArray(out_ref, out, atol=tol, rtol=tol)
+                    self.assertEqualArray(hf_ref, hf, atol=tol, rtol=tol)
+
+    def test_gated_delta_chunk(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        with mx.config.scoped_update(
+            MLX_ENABLE_TF32=1,  # make sure nax kernels are tested
+            MLX_GATED_DELTA_CHUNK=16,
+        ):
+            for dims in self.gpu_dims:
+                B, Hk, Hv, T, Dk, Dv = dims
+                with self.subTest(B=B, Hk=Hk, Hv=Hv, T=T, Dk=Dk, Dv=Dv):
+                    (out, hf), (out_ref, hf_ref) = runner(dims, reference=False)
+                    tol = 1e-4 if not mx.cuda.is_available() else 3e-2
+                    self.assertEqualArray(out_ref, out, atol=tol, rtol=tol)
+                    self.assertEqualArray(hf_ref, hf, atol=tol, rtol=tol)
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
-    def test_gated_delta_nax(self):
-        os.environ["GATED_DELTA_CHUNK"] = "16"
-        for dims in self.gpu_dims:
-            (out, hf), (out_ref, hf_ref) = runner(dims, reference=False)
-            msg = f"Failed on Dimensions: {dims}"
-            self.assertTrue(
-                mx.allclose(out_ref, out, atol=1e-1, rtol=1e-4), msg="Out " + msg
-            )
-            self.assertTrue(
-                mx.allclose(hf_ref, hf, atol=1e-1, rtol=1e-4), msg="State " + msg
-            )
+    def test_gated_delta_vjp(self):
+        for dims, vectorized_g in product(self.vjp_dims, (True, False)):
+            B, Hk, Hv, T, Dk, Dv = dims
+
+            mx.random.seed(0)
+            q = mx.random.normal(shape=(B, T, Hk, Dk))
+            k = mx.random.normal(shape=(B, T, Hk, Dk))
+            k = k / (mx.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)
+            v = mx.random.normal(shape=(B, T, Hv, Dv))
+            g_shape = (B, T, Hv, Dk) if vectorized_g else (B, T, Hv)
+            g = mx.sigmoid(mx.random.normal(shape=g_shape))
+            b = mx.sigmoid(mx.random.normal(shape=(B, T, Hv)))
+            h0 = mx.random.normal((B, Hv, Dv, Dk), dtype=mx.float32)
+            primals = [q, k, v, g, b, h0]
+
+            cotans = [
+                mx.random.normal(shape=(B, T, Hv, Dv)) * 1e-2,
+                mx.random.normal(shape=(B, Hv, Dv, Dk)) * 1e-2,
+            ]
+
+            def f(q, k, v, g, b, h0):
+                out, state = mx.fast.gated_delta_update(q, k, v, g, b, initial_state=h0)
+                return out, state
+
+            def run(fallback, chunk):
+                with mx.config.scoped_update(
+                    MLX_ENABLE_TF32=1,  # make sure nax kernels are tested
+                    MLX_GATED_DELTA_VJP_FALLBACK=1 if fallback else 0,
+                    MLX_GATED_DELTA_CHUNK_VJP=chunk,
+                ):
+                    outs, vjps = mx.vjp(f, primals, cotans)
+                    mx.eval(outs, vjps)
+                return outs, vjps
+
+            o_ref, vjp_ref = run(True, 0)
+
+            for chunk in (0, 16):
+                rtol = 1e-5 if chunk == 0 else 1e-2
+                atol = 1e-5 if chunk == 0 else 1e-2
+                with self.subTest(dims=dims, vectorized_g=vectorized_g, chunk=chunk):
+                    o_out, vjp_out = run(False, chunk)
+                    for i in range(len(o_ref)):
+                        self.assertTrue(
+                            mx.allclose(o_ref[i], o_out[i], rtol=rtol, atol=atol),
+                            msg=f"Output {i}, dims={dims}, "
+                            f"vectorized_g={vectorized_g}, chunk={chunk}",
+                        )
+                    for i in range(len(vjp_ref)):
+                        self.assertTrue(
+                            mx.allclose(vjp_ref[i], vjp_out[i], rtol=rtol, atol=atol),
+                            msg=f"Grad {i}, dims={dims}, "
+                            f"vectorized_g={vectorized_g}, chunk={chunk}",
+                        )
+            mx.clear_cache()
 
 
 if __name__ == "__main__":

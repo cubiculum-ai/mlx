@@ -43,6 +43,8 @@ bool can_reuse_alien_buffer(void* ptr) {
   return buf->storageMode() != MTL::StorageModePrivate;
 }
 
+void move_to_device_memory(Buffer, StreamOrDevice) {}
+
 } // namespace allocator
 
 namespace metal {
@@ -270,7 +272,11 @@ Buffer MetalAllocator::malloc(size_t size) {
         buffer_cache_.cache_size() - max_pool_size_);
   }
 
-  return Buffer{static_cast<void*>(buf)};
+  Buffer buffer{static_cast<void*>(buf)};
+#ifndef NDEBUG
+  track_allocation(buffer.raw_ptr(), size);
+#endif
+  return buffer;
 }
 
 void MetalAllocator::clear_cache() {
@@ -283,6 +289,9 @@ void MetalAllocator::free(Buffer buffer) {
   if (buf == nullptr) {
     return;
   }
+#ifndef NDEBUG
+  untrack_allocation(buffer.raw_ptr());
+#endif
   std::unique_lock lk(mutex_);
   assert(buf->length() <= active_memory_.load(std::memory_order_relaxed));
   active_memory_.store(
@@ -314,7 +323,6 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
     return Buffer{nullptr};
   }
   std::unique_lock lk(mutex_);
-  residency_sets_.insert(buf);
   assert(
       buf->length() <= std::numeric_limits<size_t>::max() -
           active_memory_.load(std::memory_order_relaxed));
@@ -327,7 +335,11 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
           active_memory_.load(std::memory_order_relaxed)),
       std::memory_order_relaxed);
   num_resources_++;
-  return Buffer{static_cast<void*>(buf)};
+  Buffer buffer{static_cast<void*>(buf)};
+#ifndef NDEBUG
+  track_allocation(buffer.raw_ptr(), buf->length());
+#endif
+  return buffer;
 }
 
 void MetalAllocator::release(Buffer buffer) {
@@ -335,13 +347,15 @@ void MetalAllocator::release(Buffer buffer) {
   if (buf == nullptr) {
     return;
   }
+#ifndef NDEBUG
+  untrack_allocation(buffer.raw_ptr());
+#endif
   std::unique_lock lk(mutex_);
   assert(buf->length() <= active_memory_.load(std::memory_order_relaxed));
   active_memory_.store(
       active_memory_.load(std::memory_order_relaxed) - buf->length(),
       std::memory_order_relaxed);
   num_resources_--;
-  residency_sets_.erase(buf);
   lk.unlock();
   auto pool = metal::new_scoped_memory_pool();
   buf->release();

@@ -213,73 +213,94 @@ bool equal_to(const array& a, const std::vector<T>& want) {
 
 } // namespace
 
+TEST_CASE("test arange size of a range that does not convert to int") {
+  // A size below INT_MIN, and NaN from -inf / inf: both give an empty range.
+  CHECK_EQ(arange(1e10, 0.0, 1.0).size(), 0);
+  CHECK_EQ(arange(1.7e308, -1.7e308, INFINITY).size(), 0);
+}
+
 TEST_CASE("test arange of integers near the limits of the type") {
-  // Scope switch to the cpu: this tests the CPU arange.
-  StreamContext sc(Device::cpu);
-  const int32_t imax = std::numeric_limits<int32_t>::max();
-  const int32_t imin = std::numeric_limits<int32_t>::min();
-  const int64_t lmax = std::numeric_limits<int64_t>::max();
-  const int64_t lmin = std::numeric_limits<int64_t>::min();
-  const int64_t p62 = int64_t(1) << 62;
+  for (auto device : {Device::cpu, Device::gpu}) {
+    if (device == Device::gpu && !metal::is_available()) {
+      continue;
+    }
+    INFO("device " << (device == Device::cpu ? "cpu" : "gpu"));
+    StreamContext sc(device);
+    const int32_t imax = std::numeric_limits<int32_t>::max();
+    const int32_t imin = std::numeric_limits<int32_t>::min();
+    const int64_t lmax = std::numeric_limits<int64_t>::max();
+    const int64_t lmin = std::numeric_limits<int64_t>::min();
+    const int64_t p62 = int64_t(1) << 62;
 
-  // Every output fits; the step, or the value after the last output, does
-  // not. Doubles near 2^63 are 1024 apart.
-  CHECK(
-      equal_to<int32_t>(
-          arange(2147483646.0, 2147483648.0, 1.0, int32), {imax - 1, imax}));
-  CHECK(
-      equal_to<int32_t>(
-          arange(-2147483647.0, -2147483649.0, -1.0, int32), {imin + 1, imin}));
-  CHECK(
-      equal_to<int32_t>(
-          arange(-2e9, 2e9, 3e9, int32), {-2000000000, 1000000000}));
-  CHECK(
-      equal_to<int32_t>(
-          arange(-2147483648.0, 2147483648.0, 2147483648.0, int32), {imin, 0}));
-  CHECK(
-      equal_to<int64_t>(
-          arange(
-              4611686018427387904.0, 9223372036854774784.0, p62 / 2.0, int64),
-          {p62, p62 + p62 / 2}));
-  CHECK(
-      equal_to<int64_t>(
-          arange(-9223372036854775808.0, 9223372036854775808.0, 0x1p63, int64),
-          {lmin, 0}));
-  CHECK(
-      equal_to<uint32_t>(
-          arange(4294967295.0, 4294967293.0, -1.0, uint32),
-          {4294967295u, 4294967294u}));
+    // Every output fits; the step, or the value after the last output, does
+    // not. Doubles near 2^63 are 1024 apart.
+    CHECK(
+        equal_to<int32_t>(
+            arange(2147483646.0, 2147483648.0, 1.0, int32), {imax - 1, imax}));
+    CHECK(
+        equal_to<int32_t>(
+            arange(-2147483647.0, -2147483649.0, -1.0, int32),
+            {imin + 1, imin}));
+    CHECK(
+        equal_to<int32_t>(
+            arange(-2e9, 2e9, 3e9, int32), {-2000000000, 1000000000}));
+    CHECK(
+        equal_to<int32_t>(
+            arange(-2147483648.0, 2147483648.0, 2147483648.0, int32),
+            {imin, 0}));
+    CHECK(
+        equal_to<int64_t>(
+            arange(
+                4611686018427387904.0, 9223372036854774784.0, p62 / 2.0, int64),
+            {p62, p62 + p62 / 2}));
+    CHECK(
+        equal_to<int64_t>(
+            arange(
+                -9223372036854775808.0, 9223372036854775808.0, 0x1p63, int64),
+            {lmin, 0}));
+    CHECK(
+        equal_to<uint32_t>(
+            arange(4294967295.0, 4294967293.0, -1.0, uint32),
+            {4294967295u, 4294967294u}));
+    // Every output fits, but 3 * step does not.
+    CHECK(
+        equal_to<int64_t>(
+            arange(0x1p62, -0x1p62 * 3, -0x1p62, int64), {p62, 0, -p62, lmin}));
 
-  // start + step does not fit, for one output, and start does not fit, for
-  // none.
-  CHECK(
-      equal_to<int32_t>(
-          arange(2147483647.0, 2147483648.0, 1.0, int32), {imax}));
-  CHECK(
-      equal_to<int64_t>(
-          arange(9223372036854774784.0, 0x1p63, 1024.0, int64), {lmax - 1023}));
-  auto empty = arange(3e9, 2.9e9, 1.0, int32);
-  eval(empty);
-  CHECK_EQ(empty.size(), 0);
+    // start + step does not fit, for one output, and start does not fit, for
+    // none.
+    CHECK(
+        equal_to<int32_t>(
+            arange(2147483647.0, 2147483648.0, 1.0, int32), {imax}));
+    CHECK(
+        equal_to<int64_t>(
+            arange(9223372036854774784.0, 0x1p63, 1024.0, int64),
+            {lmax - 1023}));
+    auto empty = arange(3e9, 2.9e9, 1.0, int32);
+    eval(empty);
+    CHECK_EQ(empty.size(), 0);
 
-  // Outputs that do not fit: start and start + step saturate.
-  CHECK(
-      equal_to<int32_t>(
-          arange(2147483648.0, 2147483651.0, 1.0, int32), {imax, imax, imax}));
-  CHECK(
-      equal_to<int32_t>(
-          arange(-2147483651.0, -2147483648.0, 1.0, int32),
-          {imin, imin, imin}));
-  CHECK(equal_to<uint32_t>(arange(-1.0, 2.0, 1.0, uint32), {0, 0, 0}));
-  CHECK(
-      equal_to<int64_t>(
-          arange(0x1p63, 0x1p63 + 6144.0, 2048.0, int64), {lmax, lmax, lmax}));
-  // For 8 and 16 bit types, only that the result is defined: the values are
-  // not specified.
-  for (auto t : {int8, uint8, int16, uint16}) {
-    auto r = arange(-1e6, -1e6 + 3, 1.0, t);
-    eval(r);
-    CHECK_EQ(r.size(), 3);
+    // Outputs that do not fit: start and start + step saturate.
+    CHECK(
+        equal_to<int32_t>(
+            arange(2147483648.0, 2147483651.0, 1.0, int32),
+            {imax, imax, imax}));
+    CHECK(
+        equal_to<int32_t>(
+            arange(-2147483651.0, -2147483648.0, 1.0, int32),
+            {imin, imin, imin}));
+    CHECK(equal_to<uint32_t>(arange(-1.0, 2.0, 1.0, uint32), {0, 0, 0}));
+    CHECK(
+        equal_to<int64_t>(
+            arange(0x1p63, 0x1p63 + 6144.0, 2048.0, int64),
+            {lmax, lmax, lmax}));
+    // For 8 and 16 bit types, only that the result is defined: the values are
+    // not specified.
+    for (auto t : {int8, uint8, int16, uint16}) {
+      auto r = arange(-1e6, -1e6 + 3, 1.0, t);
+      eval(r);
+      CHECK_EQ(r.size(), 3);
+    }
   }
 }
 
@@ -327,7 +348,7 @@ double max_finite(Dtype dtype) {
                           : std::numeric_limits<double>::max();
 }
 
-enum class Mode { eager, simd, copy, compiled };
+enum class Mode { eager, simd, copy, compiled, gpu, gpu_compiled };
 
 // The Simd constructors convert like astype. Float16 and bfloat16 are only
 // converted one value at a time.
@@ -365,6 +386,12 @@ std::vector<array> cast_to(const std::vector<array>& inputs) {
   return {astype(x, TypeToDtype<T>(), Device::cpu)};
 }
 
+template <typename T>
+std::vector<array> cast_to_on_gpu(const std::vector<array>& inputs) {
+  auto x = multiply(inputs[0], array(1, inputs[0].dtype()), Device::gpu);
+  return {astype(x, TypeToDtype<T>(), Device::gpu)};
+}
+
 // Check astype to T on the CPU for each float type that holds the inputs
 // exactly, with at least 40 values (more than the widest SIMD loop).
 template <typename T>
@@ -373,7 +400,11 @@ void check_float_to_int(const std::vector<CastRow<T>>& rows, Mode mode) {
   auto equal = [](const array& a, const array& b) {
     return array_equal(a, b).item<bool>();
   };
+  bool on_gpu = mode == Mode::gpu || mode == Mode::gpu_compiled;
   for (auto src : {float16, bfloat16, float32, float64}) {
+    if (on_gpu && src == float64) {
+      continue;
+    }
     INFO("from " << name_of(src) << " to " << name_of(dtype));
     std::vector<double> in;
     std::vector<T> out;
@@ -406,6 +437,28 @@ void check_float_to_int(const std::vector<CastRow<T>>& rows, Mode mode) {
     int n = (std::max<int>(in.size(), 40) + 19) / 20 * 20;
     auto [x, expected] = make(n);
 
+    if (mode == Mode::gpu) {
+      // Contiguous, strided (general copy) and broadcast (scalar copy)
+      CHECK(equal(astype(x, dtype, Device::gpu), expected));
+      CHECK(equal(
+          astype(slice(x, {0}, {n}, {2}), dtype, Device::gpu),
+          slice(expected, {0}, {n}, {2})));
+      bool scalars_ok = true;
+      for (size_t i = 0; i < in.size(); ++i) {
+        auto s = astype(array(in[i], float64), src, Device::cpu);
+        auto got = astype(broadcast_to(s, {3}), dtype, Device::gpu);
+        scalars_ok &= equal(got, broadcast_to(array(out[i], dtype), {3}));
+      }
+      CHECK(scalars_ok);
+      continue;
+    }
+    if (mode == Mode::gpu_compiled) {
+      auto f = compile(cast_to_on_gpu<T>);
+      CHECK(equal(f({x})[0], expected));
+      CHECK(equal(
+          f({slice(x, {0}, {n}, {2})})[0], slice(expected, {0}, {n}, {2})));
+      continue;
+    }
     if (mode == Mode::compiled) {
       auto f = compile(cast_to<T>);
       CHECK(equal(f({x})[0], expected));
@@ -676,6 +729,17 @@ TEST_CASE("test astype from float to integer saturates") {
   // The kernels of compile are built with a C++ compiler
   SUBCASE("compiled") {
     run(Mode::compiled);
+  }
+  // Metal converts in its copy kernels and in fused kernels
+  SUBCASE("gpu") {
+    if (metal::is_available()) {
+      run(Mode::gpu);
+    }
+  }
+  SUBCASE("gpu compiled") {
+    if (metal::is_available()) {
+      run(Mode::gpu_compiled);
+    }
   }
   // The CPU kernels of exp, sin and cos have lanes that do not fit in an
   // integer (NaN, inf, large values). UBSan reports them if the kernels

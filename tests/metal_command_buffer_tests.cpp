@@ -11,7 +11,7 @@ TEST_CASE("test Metal command buffer budget uses storage bytes") {
   const auto stream = new_stream(Device::gpu);
   auto& encoder = metal::get_command_encoder(stream);
   const auto max_mb =
-      std::get<1>(metal::device(stream.device).get_max_ops_mb_per_buffer());
+      env::max_mb_per_buffer(std::get<1>(metal::device(stream.device).get_default_max_ops_mb_per_buffer()));
   CAPTURE(max_mb);
   REQUIRE(max_mb >= 0);
   REQUIRE(max_mb <= 256);
@@ -35,7 +35,7 @@ TEST_CASE("test Metal command buffer budget counts broadcast storage once") {
   const auto stream = new_stream(Device::gpu);
   auto& encoder = metal::get_command_encoder(stream);
   const auto max_mb =
-      std::get<1>(metal::device(stream.device).get_max_ops_mb_per_buffer());
+      env::max_mb_per_buffer(std::get<1>(metal::device(stream.device).get_default_max_ops_mb_per_buffer()));
   REQUIRE(max_mb >= 1);
   REQUIRE(max_mb <= 256);
   const auto count = ((max_mb + 1) << 20) / sizeof(float) + 1;
@@ -54,7 +54,7 @@ TEST_CASE("test Metal command buffer budget deduplicates aliased inputs") {
   const auto stream = new_stream(Device::gpu);
   auto& encoder = metal::get_command_encoder(stream);
   const auto max_mb =
-      std::get<1>(metal::device(stream.device).get_max_ops_mb_per_buffer());
+      env::max_mb_per_buffer(std::get<1>(metal::device(stream.device).get_default_max_ops_mb_per_buffer()));
   REQUIRE(max_mb >= 1);
   REQUIRE(max_mb <= 256);
   const auto count = ((max_mb + 1) << 20) / (2 * sizeof(float));

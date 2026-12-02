@@ -15,10 +15,10 @@ from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
 try:
     import torch
-    import torch.nn.functional as F
+    import torch.nn.functional as F  # noqa: F401
 
     has_torch = True
-except ImportError as e:
+except ImportError:
     has_torch = False
 
 
@@ -132,7 +132,7 @@ class TestOptimizers(mlx_tests.MLXTestCase):
             "first": [mx.zeros((10,)), mx.zeros((1,))],
             "second": mx.zeros((1,)),
         }
-        grads = tree_map(lambda x: mx.ones_like(x), params)
+        _grads = tree_map(lambda x: mx.ones_like(x), params)
 
         # Explicit init
         optim = opt.Adagrad(learning_rate=1e-2)
@@ -150,7 +150,7 @@ class TestOptimizers(mlx_tests.MLXTestCase):
             "first": [mx.zeros((10,)), mx.zeros((1,))],
             "second": mx.zeros((1,)),
         }
-        grads = tree_map(lambda x: mx.ones_like(x), params)
+        _grads = tree_map(lambda x: mx.ones_like(x), params)
 
         # Explicit init
         optim = opt.AdaDelta(learning_rate=1e-2)
@@ -263,7 +263,7 @@ class TestOptimizers(mlx_tests.MLXTestCase):
             "first": [mx.zeros((10,)), mx.zeros((1,))],
             "second": mx.zeros((1,)),
         }
-        grads = tree_map(lambda x: mx.ones_like(x), params)
+        _grads = tree_map(lambda x: mx.ones_like(x), params)
 
         # Explicit init
         optim = opt.Lion(learning_rate=1e-2)
@@ -406,7 +406,7 @@ class TestOptimizers(mlx_tests.MLXTestCase):
         uncompiled_params = model.parameters()
 
         # Pure version
-        def loss(params, x):
+        def loss(params, x):  # noqa: F811
             model.update(params)
             return model(x).sum()
 
@@ -426,7 +426,7 @@ class TestOptimizers(mlx_tests.MLXTestCase):
         self.assertTrue(mx.allclose(pure_params["bias"], uncompiled_params["bias"]))
 
         # Impure version
-        def loss(model, x):
+        def loss(model, x):  # noqa: F811
             return model(x).sum()
 
         model.update(orig_params)
@@ -514,6 +514,13 @@ class TestSchedulers(mlx_tests.MLXTestCase):
         self.assertEqual(schedule(5).item(), 5)
         self.assertEqual(schedule(7).item(), 5)
 
+    def test_linear_schedule_endpoint(self):
+        end = 2.0**-30
+        schedule = opt.linear_schedule(1.0, end, steps=8)
+
+        rates = schedule(mx.array([0, 4, 8, 9], dtype=mx.uint64))
+        self.assertEqual(rates.tolist(), [1.0, 0.5, end, end])
+
     def test_linear_warmup_with_cosine_decay(self):
         warmup_schedule = opt.schedulers.linear_schedule(0.0, 1e-5, 100)
         cosine_schedule = opt.schedulers.cosine_decay(1e-5, 100)
@@ -558,8 +565,8 @@ class TestSchedulers(mlx_tests.MLXTestCase):
 
         # Test with large gradients that require clipping
         large_grads = {
-            "first": [mx.array([10, 20]), mx.array([10])],
-            "second": mx.array([30]),
+            "first": [mx.array([10.0, 20.0]), mx.array([10.0])],
+            "second": mx.array([30.0]),
         }
         max_norm = 1.0  # A small max_norm that should trigger clipping
         clipped_grads, total_norm = opt.clip_grad_norm(large_grads, max_norm)

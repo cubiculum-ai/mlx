@@ -114,7 +114,8 @@ void validate_quantized_input(
     const array& scales,
     int group_size,
     int bits,
-    const std::optional<array>& biases = std::nullopt) {
+    const std::optional<array>& biases = std::nullopt,
+    bool block_scales = false) {
   if (w.dtype() != uint32) {
     std::ostringstream msg;
     msg << "[" << tag << "] The weight matrix should be uint32 "
@@ -140,6 +141,22 @@ void validate_quantized_input(
     throw std::invalid_argument(msg.str());
   }
 
+  if (block_scales) {
+    auto num_tiles = [group_size](int n) {
+      return (n + group_size - 1) / group_size;
+    };
+    if (scales.shape(-2) != num_tiles(w.shape(-2)) ||
+        scales.shape(-1) != num_tiles(w.shape(-1) * 32 / bits)) {
+      std::ostringstream msg;
+      msg << "[" << tag << "] Expected one scale per [" << group_size << ", "
+          << group_size << "] tile of the weight. w.shape() == " << w.shape()
+          << " and scales.shape() == " << scales.shape()
+          << " with bits=" << bits;
+      throw std::invalid_argument(msg.str());
+    }
+    return;
+  }
+
   if (w.shape(-1) * 32 / bits != scales.shape(-1) * group_size) {
     std::ostringstream msg;
     msg << "[" << tag << "] The shapes of the weight and scales are "
@@ -158,8 +175,10 @@ std::pair<int, int> extract_quantized_matmul_dims(
     const std::optional<array>& biases,
     bool transpose,
     int group_size,
-    int bits) {
-  validate_quantized_input(tag, w, scales, group_size, bits, biases);
+    int bits,
+    bool block_scales = false) {
+  validate_quantized_input(
+      tag, w, scales, group_size, bits, biases, block_scales);
 
   int x_inner_dims = x.shape(-1);
 
@@ -219,7 +238,8 @@ array arange(
     throw std::invalid_argument("[arange] Maximum size exceeded.");
   }
 
-  int size = std::max(static_cast<int>(real_size), 0);
+  // NaN (-inf / inf) and sizes below INT_MIN do not convert to int.
+  int size = real_size > 0 ? static_cast<int>(real_size) : 0;
   return array(
       {size},
       dtype,
@@ -485,34 +505,11 @@ array unflatten(
     throw std::out_of_range(msg.str());
   }
 
-  size_t size = 1;
-  int infer_idx = -1;
-  for (int i = 0; i < shape.size(); ++i) {
-    if (shape[i] == -1) {
-      if (infer_idx >= 0) {
-        throw std::invalid_argument(
-            "[Unflatten] Can only infer one dimension.");
-      }
-      infer_idx = i;
-    } else {
-      size *= shape[i];
-    }
-  }
-  if (infer_idx >= 0) {
-    shape[infer_idx] = safe_cast(a.shape(ax) / size, "unflatten");
-    size *= shape[infer_idx];
-  }
-  if (size != a.shape(ax)) {
-    std::ostringstream msg;
-    msg << "[Unflatten] Cannot unflatten axis " << axis << " with size "
-        << a.shape(ax) << " into shape " << shape << ".";
-    throw std::invalid_argument(msg.str());
-  }
-  if (shape.size() == 1) {
+  auto out_shape = Unflatten::output_shape(a, ax, shape);
+  if (shape.size() == 1 && (shape[0] == -1 || !detail::in_dynamic_tracing())) {
     return a;
   }
 
-  auto out_shape = Unflatten::output_shape(a, ax, shape);
   return array(
       std::move(out_shape),
       a.dtype(),
@@ -2657,6 +2654,31 @@ array min(
   return min(a, std::vector<int>{axis}, keepdims, s);
 }
 
+std::tuple<array, array>
+minmax(const array& a, bool keepdims, StreamOrDevice s /* = {}*/) {
+  std::vector<int> axes(a.ndim());
+  std::iota(axes.begin(), axes.end(), 0);
+  return {min(a, axes, keepdims, s), max(a, axes, keepdims, s)};
+}
+
+std::tuple<array, array> minmax(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims /* = false */,
+    StreamOrDevice s /* = {}*/) {
+  return {min(a, axes, keepdims, s), max(a, axes, keepdims, s)};
+}
+
+std::tuple<array, array> minmax(
+    const array& a,
+    int axis,
+    bool keepdims /* = false */,
+    StreamOrDevice s /* = {} */) {
+  return {
+      min(a, std::vector<int>{axis}, keepdims, s),
+      max(a, std::vector<int>{axis}, keepdims, s)};
+}
+
 array argmin(const array& a, bool keepdims, StreamOrDevice s /* = {} */) {
   auto result = argmin(flatten(a, s), 0, true, s);
   if (keepdims && a.ndim() > 0) {
@@ -2961,6 +2983,148 @@ array topk(const array& a, int k, int axis, StreamOrDevice s /* = {}*/) {
   return slice(a_partitioned, slice_starts, slice_ends, s);
 }
 
+std::vector<array> unique(
+    const array& a,
+    int size,
+    bool return_index /* = false */,
+    bool return_inverse /* = false */,
+    bool return_counts /* = false */,
+    const std::optional<array>& fill_value /* = std::nullopt */,
+    StreamOrDevice s /* = {} */) {
+  // Validate args
+  if (size < 0) {
+    std::ostringstream msg;
+    msg << "[unique] Received negative size " << size << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if (fill_value && fill_value->size() != 1) {
+    std::ostringstream msg;
+    msg << "[unique] Fill value must have one element, but got shape "
+        << fill_value->shape() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  const auto flat = flatten(a, s);
+  const int n = flat.size();
+
+  // Handle the edge case of an empty array.
+  if (n == 0) {
+    // Without an element there is no default fill value.
+    if (size > 0 && !fill_value) {
+      throw std::invalid_argument(
+          "[unique] A fill value is required for an empty input with a"
+          " non-zero size.");
+    }
+    std::vector<array> out;
+    out.push_back(
+        size == 0 ? flat
+                  : full(
+                        {size},
+                        astype(reshape(*fill_value, {}, s), flat.dtype(), s),
+                        flat.dtype(),
+                        s));
+    if (return_index) {
+      out.push_back(zeros({size}, uint32, s));
+    }
+    if (return_inverse) {
+      out.push_back(zeros(a.shape(), uint32, s));
+    }
+    if (return_counts) {
+      out.push_back(zeros({size}, int32, s));
+    }
+    return out;
+  }
+
+  // Sort the array. The values stay differentiable, the permutation does not.
+  std::optional<array> order;
+  if (return_index || return_inverse) {
+    order = stop_gradient(argsort(flat, 0, s), s);
+  }
+  const auto sorted = order ? take(flat, *order, 0, s) : sort(flat, 0, s);
+
+  // Edge detection on the sorted array, true where a new unique
+  // value starts in the sorted array.
+  const auto boundary = concatenate(
+      {array({true}),
+       not_equal(
+           slice(sorted, {1}, {n}, s), slice(sorted, {0}, {n - 1}, s), s)},
+      0,
+      s);
+
+  // Cumsum on boundary gives each sorted element the index of the unique
+  // value it belongs to. It indexes the output, so it is not differentiable.
+  const auto group = stop_gradient(
+      subtract(
+          cumsum(astype(boundary, uint32, s), 0, false, true, s),
+          array(1, uint32),
+          s),
+      s);
+
+  // Use smallest element of the sorted array (index 0) as padding by default.
+  const auto fill = fill_value
+      ? astype(reshape(*fill_value, {}, s), flat.dtype(), s)
+      : slice(sorted, {0}, {1}, s);
+
+  const int buffer_size = std::max(n, size);
+  // Scatter positions rather than values in the sorted array (64 bit values
+  // would fail to scatter on the GPU).
+  const auto slots = stop_gradient(
+      slice(
+          scatter_max(
+              zeros({buffer_size}, uint32, s),
+              group,
+              expand_dims(
+                  where(
+                      boundary,
+                      add(arange(n, uint32, s), array(1, uint32), s),
+                      array(0, uint32),
+                      s),
+                  1,
+                  s),
+              0,
+              s),
+          {0},
+          {size},
+          s),
+      s);
+  const auto used = greater(slots, array(0, uint32), s);
+  const auto positions =
+      subtract(maximum(slots, array(1, uint32), s), array(1, uint32), s);
+
+  // Build the output arrays.
+  std::vector<array> out;
+  out.push_back(where(used, take(sorted, positions, 0, s), fill, s));
+  if (return_index) {
+    // The sort is stable, so the first sorted position of a group holds the
+    // first occurrence in the input. Unused slots point at position zero,
+    // which pads with the index of the smallest unique value.
+    out.push_back(take(*order, positions, 0, s));
+  }
+  if (return_inverse) {
+    // Clamp so that the indices stay inside a truncated output. Without a
+    // truncation every group index is already smaller than size.
+    const auto clamped =
+        minimum(group, array(std::max(size - 1, 0), uint32), s);
+    const auto inverse = scatter(
+        zeros({n}, uint32, s), *order, expand_dims(clamped, 1, s), 0, s);
+    out.push_back(reshape(inverse, a.shape(), s));
+  }
+  // Padding entries count zero, so counts sum to the input size unless the
+  // output was truncated.
+  if (return_counts) {
+    out.push_back(slice(
+        scatter_add(
+            zeros({buffer_size}, int32, s),
+            group,
+            ones({n, 1}, int32, s),
+            0,
+            s),
+        {0},
+        {size},
+        s));
+  }
+  return out;
+}
+
 array logsumexp(const array& a, bool keepdims, StreamOrDevice s /* = {}*/) {
   std::vector<int> axes(a.ndim());
   std::iota(axes.begin(), axes.end(), 0);
@@ -3050,6 +3214,19 @@ array operator-(const array& a) {
 
 array sign(const array& a, StreamOrDevice s /* = {} */) {
   return array(a.shape(), a.dtype(), std::make_shared<Sign>(to_stream(s)), {a});
+}
+
+array signbit(const array& a, StreamOrDevice s /* = {} */) {
+  if (issubdtype(a.dtype(), complexfloating)) {
+    throw std::invalid_argument("[signbit] Not supported for complex types.");
+  }
+  if (a.dtype() == bool_ || issubdtype(a.dtype(), unsignedinteger)) {
+    return full(a.shape(), false, bool_, s);
+  }
+  if (issubdtype(a.dtype(), signedinteger)) {
+    return less(a, array(0, a.dtype()), s);
+  }
+  return array(a.shape(), bool_, std::make_shared<SignBit>(to_stream(s)), {a});
 }
 
 array logical_not(const array& a, StreamOrDevice s /* = {} */) {
@@ -3173,18 +3350,13 @@ array floor_divide(
     // rounds up to the next integer.
     return divmod(a, b, s)[0];
   }
-
   auto inputs = broadcast_arrays({astype(a, dtype, s), astype(b, dtype, s)}, s);
   auto shape = inputs[0].shape();
-  auto quotient = array(
-      shape, dtype, std::make_shared<Divide>(to_stream(s)), std::move(inputs));
-  auto rem = remainder(a, b, s);
-  auto zero = array(0, dtype);
-  auto step = logical_and(
-      not_equal(rem, zero, s),
-      not_equal(less(a, zero, s), less(b, zero, s), s),
-      s);
-  return subtract(quotient, astype(step, dtype, s), s);
+  return array(
+      shape,
+      dtype,
+      std::make_shared<FloorDivide>(to_stream(s)),
+      std::move(inputs));
 }
 
 array remainder(const array& a, const array& b, StreamOrDevice s /* = {} */) {
@@ -4712,6 +4884,10 @@ std::pair<int, int> quantization_params_from_mode(
       default_group_size = 32;
       default_bits = 8;
       break;
+    case QuantizationMode::Fp8:
+      default_group_size = 128;
+      default_bits = 8;
+      break;
   }
   return {
       group_size_.has_value() ? *group_size_ : default_group_size,
@@ -4750,6 +4926,14 @@ std::pair<Dtype, QuantizationMode> validate_mode_with_type(
       return {*out_type, qmode};
     } else {
       return {dtype, qmode};
+    }
+  } else if (qmode == QuantizationMode::Fp8) {
+    if (scales.dtype() != float32 && scales.dtype() != bfloat16) {
+      std::ostringstream msg;
+      msg << "[" << tag << "] Scale type must be float32 or bfloat16 for "
+          << "quantization mode 'fp8' but received type " << scales.dtype()
+          << ".";
+      throw std::invalid_argument(msg.str());
     }
   } else if (scales.dtype() != uint8) {
     std::ostringstream msg;
@@ -4810,6 +4994,48 @@ bool reads_mixed_bf16_f16(const Stream& s) {
 
 } // namespace
 
+void validate_fp8_block_params(
+    std::string_view tag,
+    QuantizationMode qmode,
+    int group_size,
+    int bits) {
+  if (qmode != QuantizationMode::Fp8) {
+    return;
+  }
+  if (group_size != 128 || bits != 8) {
+    std::ostringstream msg;
+    msg << "[" << tag << "] 'fp8' quantization requires group size 128 and "
+        << "8 bits but got group_size=" << group_size << " and bits=" << bits
+        << ".";
+    throw std::invalid_argument(msg.str());
+  }
+}
+
+void validate_fp8_block_gpu(
+    std::string_view tag,
+    QuantizationMode qmode,
+    const array& w,
+    int group_size,
+    int bits,
+    StreamOrDevice s) {
+  if (qmode != QuantizationMode::Fp8 || to_stream(s).device != Device::gpu) {
+    return;
+  }
+  if (cu::is_available()) {
+    std::ostringstream msg;
+    msg << "[" << tag << "] 'fp8' quantization is not supported on CUDA yet.";
+    throw std::invalid_argument(msg.str());
+  }
+  int cols = w.shape(-1) * 32 / bits;
+  if (cols % group_size != 0) {
+    std::ostringstream msg;
+    msg << "[" << tag << "] 'fp8' quantization on the GPU requires the last "
+        << "dimension of the matrix to be a multiple of " << group_size
+        << " but got " << cols << ".";
+    throw std::invalid_argument(msg.str());
+  }
+}
+
 array quantized_matmul(
     const array& x,
     const array& w,
@@ -4826,8 +5052,18 @@ array quantized_matmul(
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
   // Check and extract the quantized matrix shape against x
+  validate_fp8_block_params("quantized_matmul", qmode, group_size, bits);
+  validate_fp8_block_gpu("quantized_matmul", qmode, w, group_size, bits, s);
   auto [w_inner_dims, w_outer_dims] = extract_quantized_matmul_dims(
-      "quantized_matmul", x, w, scales, biases, transpose, group_size, bits);
+      "quantized_matmul",
+      x,
+      w,
+      scales,
+      biases,
+      transpose,
+      group_size,
+      bits,
+      qmode == QuantizationMode::Fp8);
   // With no batch dimensions in x, the output does not broadcast with the
   // batch of w. Then an empty batch leaves no matrix to multiply with.
   if (x.ndim() <= 2 &&
@@ -4877,6 +5113,8 @@ array quantized_matmul(
                                       w,
                                       astype(scales, dtype, s),
                                       astype(*biases, dtype, s)};
+  } else if (qmode == QuantizationMode::Fp8) {
+    inputs = {x, w, astype(scales, float32, s)};
   } else {
     inputs = {x, w, scales};
   }
@@ -4900,6 +5138,12 @@ void validate_qqmm_mode(std::string_view tag, QuantizationMode qmode) {
     std::ostringstream msg;
     msg << "[" << tag << "] Only 'nvfp4', 'mxfp4' and 'mxfp8' quantization "
         << "modes are supported but received 'affine'.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (qmode == QuantizationMode::Fp8) {
+    std::ostringstream msg;
+    msg << "[" << tag << "] Only 'nvfp4', 'mxfp4' and 'mxfp8' quantization "
+        << "modes are supported but received 'fp8'.";
     throw std::invalid_argument(msg.str());
   }
 }
@@ -5297,6 +5541,10 @@ std::vector<array> quantize(
     const std::optional<array>& global_scale /* = std::nullopt */,
     StreamOrDevice s /* = {} */) {
   auto qmode = string_to_quantization_mode(mode, "quantize");
+  if (qmode == QuantizationMode::Fp8) {
+    throw std::invalid_argument(
+        "[quantize] Quantizing to 'fp8' is not supported yet.");
+  }
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
   if (!issubdtype(w.dtype(), floating)) {
@@ -5590,6 +5838,19 @@ array dequantize(
   }
   validate_global_scale("dequantize", qmode, global_scale);
 
+  if (qmode == QuantizationMode::Fp8) {
+    validate_fp8_block_params("dequantize", qmode, group_size, bits);
+    validate_quantized_input(
+        "dequantize", w, scales, group_size, bits, std::nullopt, true);
+    // Expand the tile scales to the unpacked matrix and scale the elements
+    auto wf = from_fp8(view(w, uint8, s), float32, s);
+    auto sc = astype(scales, float32, s);
+    sc = repeat(sc, group_size, -2, s);
+    sc = repeat(sc, group_size, -1, s);
+    sc = slice(sc, Shape(sc.ndim(), 0), wf.shape(), s);
+    return astype(multiply(wf, sc, s), out_type, s);
+  }
+
   if (qmode == QuantizationMode::Affine) {
     return astype(
         affine_dequantize(w, scales, *biases, group_size, bits, s),
@@ -5669,8 +5930,18 @@ array gather_qmm(
       validate_mode_with_type("gather_qmm", scales, biases, std::nullopt, mode);
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
+  validate_fp8_block_params("gather_qmm", qmode, group_size, bits);
+  validate_fp8_block_gpu("gather_qmm", qmode, w, group_size, bits, s);
   auto [w_inner_dims, w_outer_dims] = extract_quantized_matmul_dims(
-      "gather_qmm", x, w, scales, biases, transpose, group_size, bits);
+      "gather_qmm",
+      x,
+      w,
+      scales,
+      biases,
+      transpose,
+      group_size,
+      bits,
+      qmode == QuantizationMode::Fp8);
   if (global_scale) {
     if (qmode != QuantizationMode::Nvfp4) {
       throw std::invalid_argument(
@@ -5751,7 +6022,11 @@ array gather_qmm(
               std::move(lhs_indices),
               std::move(rhs_indices)};
   } else {
-    inputs = {astype(x, out_type, s), std::move(w), std::move(scales)};
+    inputs = {
+        astype(x, out_type, s),
+        std::move(w),
+        qmode == QuantizationMode::Fp8 ? astype(scales, float32, s)
+                                       : std::move(scales)};
     if (global_scale) {
       inputs.push_back(*global_scale);
     }
@@ -6409,6 +6684,62 @@ array segmented_mm(
       out_type,
       std::make_shared<SegmentedMM>(to_stream(s)),
       {std::move(a), std::move(b), std::move(segments)});
+}
+
+array grouped_mm(
+    array a,
+    array b,
+    array token_offsets,
+    StreamOrDevice s /* = {} */) {
+  if (b.ndim() != 3) {
+    std::ostringstream msg;
+    msg << "[grouped_mm] Second input must have 3 dimensions (num_groups, N, K) but "
+        << "b.ndim() == " << b.ndim() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
+  if (a.ndim() != 2) {
+    std::ostringstream msg;
+    msg << "[grouped_mm] First input must have 2 dimensions but "
+        << "a.ndim() == " << a.ndim() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
+  if (a.shape(-1) != b.shape(-2)) {
+    std::ostringstream msg;
+    msg << "[grouped_mm] Last dimension of first input with shape " << a.shape()
+        << " must match second to last dimension of"
+        << " second input with shape " << b.shape() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
+  auto out_type = result_type(a, b);
+  if (!issubdtype(out_type, floating)) {
+    std::ostringstream msg;
+    msg << "[grouped_mm] Only real floating point types are supported but "
+        << a.dtype() << " and " << b.dtype()
+        << " were provided which results in " << out_type
+        << ", which is not a real floating point type.";
+    throw std::invalid_argument(msg.str());
+  }
+
+  a = astype(a, out_type, s);
+  b = astype(b, out_type, s);
+
+  if (!issubdtype(token_offsets.dtype(), integer)) {
+    throw std::invalid_argument(
+        "[grouped_mm] Got token_offsets with invalid dtype. Indices must be integral.");
+  }
+  token_offsets = astype(token_offsets, int32, s);
+
+  auto out_shape = a.shape();
+  out_shape.back() = b.shape(-1);
+
+  return array(
+      std::move(out_shape),
+      out_type,
+      std::make_shared<GroupedMM>(to_stream(s)),
+      {std::move(a), std::move(b), std::move(token_offsets)});
 }
 
 array diagonal(
