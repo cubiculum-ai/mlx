@@ -1,6 +1,7 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <cstdlib>
+#include <functional>
 #include <sstream>
 
 #include <fmt/format.h>
@@ -23,8 +24,16 @@
 
 namespace std {
 
-// Required for putting the pointer in unordered_set.
-template <class T>
+// Required for putting the pointer in set.
+template <typename T>
+struct less<NS::SharedPtr<T>> {
+  bool operator()(const NS::SharedPtr<T>& lhs, const NS::SharedPtr<T>& rhs)
+      const {
+    return std::less<T*>{}(lhs.get(), rhs.get());
+  }
+};
+
+template <typename T>
 struct hash<NS::SharedPtr<T>> {
   size_t operator()(const NS::SharedPtr<T>& p) const {
     return std::hash<T*>{}(p.get());
@@ -507,7 +516,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
 
   // Keep references to the fences we waited on and put them in the completion
   // handler so they are not prematurely released.
-  std::unordered_set<NS::SharedPtr<MTL::Fence>> waiting_on;
+  SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
   {
     std::lock_guard lk(outputs_mtx_);
     for (auto& in : all_inputs_) {

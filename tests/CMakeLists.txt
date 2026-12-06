@@ -56,6 +56,7 @@ target_sources(
           upstream_metal_kernel_tests.cpp
           random_tests.cpp
           scheduler_tests.cpp
+          small_unordered_set_tests.cpp
           utils_tests.cpp
           vmap_tests.cpp
           linalg_tests.cpp
