@@ -22,7 +22,10 @@ inline int gated_delta_chunk_size(Dtype dtype, bool vectorized_g, int T) {
   }
   bool nax =
       metal::is_nax_available() && (env::enable_tf32() || dtype != float32);
-  int C = config::get("MLX_GATED_DELTA_CHUNK", T > 8 ? (nax ? 16 : 8) : 1);
+  int C = config::get("MLX_GATED_DELTA_CHUNK", 0);
+  if (C <= 0) {
+    C = T > 8 ? (nax ? 16 : 8) : 1;
+  }
   return (C == 16 && !nax) ? 8 : C;
 }
 
