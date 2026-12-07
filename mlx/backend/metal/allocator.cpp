@@ -244,6 +244,18 @@ Buffer MetalAllocator::malloc(size_t size) {
       buf = device_->newBuffer(size, resource_options);
     }
     if (!buf) {
+      lk.lock();
+      bool reclaimed = false;
+      if (buffer_cache_.cache_size() > 0) {
+        num_resources_ -= buffer_cache_.clear();
+        reclaimed = true;
+      }
+      lk.unlock();
+      if (reclaimed) {
+        buf = device_->newBuffer(size, resource_options);
+      }
+    }
+    if (!buf) {
       std::ostringstream msg;
       msg << "[malloc] Unable to allocate " << size << " bytes.";
       throw std::runtime_error(msg.str());
