@@ -475,9 +475,10 @@ void sdpa_full_self_attention_metal(
   //
   // Skipped when the logsumexp is needed
   bool pad_default = qL >= 512 && kL >= 512 && !do_causal_ && !mask && !sinks;
+  int pad_cfg = config::get("MLX_SDPA_PAD_HEAD_DIM", -1);
+  bool pad_enabled = (pad_cfg >= 0) ? (pad_cfg == 1) : pad_default;
   if ((D == 72 || D == 80) && lse == nullptr && metal::is_nax_available() &&
-      (q.dtype() == float16 || q.dtype() == bfloat16) &&
-      config::get("MLX_SDPA_PAD_HEAD_DIM", pad_default ? 1 : 0) == 1) {
+      (q.dtype() == float16 || q.dtype() == bfloat16) && pad_enabled) {
     constexpr int pad_to = 96;
     auto& enc = metal::get_command_encoder(s);
     array zero = array(0, q.dtype());
@@ -1424,11 +1425,24 @@ void sdpa_vjp_blocked(
   auto [BQ, BK] = sdpa_vjp_blocks(B, H, qL, kL, q.dtype());
 
   Dtype ctype = q.dtype();
+  Dtype gtype = ctype;
   std::string tname = get_type_string(ctype);
 
   auto ds_kernel = d.get_kernel("sdpa_vjp_ds_" + tname);
-  auto red_add = d.get_kernel("sdpa_vjp_reduce_add_" + tname);
-  auto red_set = d.get_kernel("sdpa_vjp_reduce_set_" + tname);
+  auto red_add = d.get_kernel("sdpa_vjp_reduce_add_" + tname + "_" + tname);
+  auto red_set = d.get_kernel("sdpa_vjp_reduce_set_" + tname + "_" + tname);
+  auto red_add_g = red_add;
+  auto red_set_g = red_set;
+
+  // In float16, small dS values underflow. So for float16, dS and the dQ and
+  // dK tiles made from it stay in float32.
+  bool ds32 = (ctype == float16);
+  if (ds32) {
+    gtype = float32;
+    std::string gname = get_type_string(gtype) + "_" + tname;
+    red_add_g = d.get_kernel("sdpa_vjp_reduce_add_" + gname);
+    red_set_g = d.get_kernel("sdpa_vjp_reduce_set_" + gname);
+  }
 
   // Temporary tiles. The scores S stay in float32 to keep precision.
   array s_buf = vjp_alloc({BH, BQ, BK}, float32, s);
@@ -1445,8 +1459,8 @@ void sdpa_vjp_blocked(
   }
 
   // Output of the gemms
-  array dq_tile = vjp_alloc({BH, BQ, D}, ctype, s);
-  array dk_tile = vjp_alloc({BH, BK, D}, ctype, s);
+  array dq_tile = vjp_alloc({BH, BQ, D}, gtype, s);
+  array dk_tile = vjp_alloc({BH, BK, D}, gtype, s);
   array dv_tile = vjp_alloc({BH, BK, Dv}, ctype, s);
 
   // Accumulators for the result
@@ -1465,8 +1479,8 @@ void sdpa_vjp_blocked(
                         int acc_rows,
                         int row_off,
                         int nbh,
-                        bool accum) {
-    compute_encoder.set_compute_pipeline_state(accum ? red_add : red_set);
+                        MTL::ComputePipelineState* reduce_kernel) {
+    compute_encoder.set_compute_pipeline_state(reduce_kernel);
     compute_encoder.set_input_array(src, 0);
     compute_encoder.set_input_array(acc, 1);
     compute_encoder.set_output_array(acc, 1);
@@ -1573,8 +1587,10 @@ void sdpa_vjp_blocked(
           o_bs,
           v_bs);
 
-      // dS overwrites dP; each element is read once and written once
-      array ds_v = vjp_view(dp_buf, {BH, bq_len, bk_len});
+      // dS overwrites S (float16) or dP (other types). Each element is read
+      // once and written once.
+      array ds_v = vjp_view(ds32 ? s_buf : dp_buf, {BH, bq_len, bk_len});
+      // The dQ and dK gemms need operands in the dtype of dS.
       array p_v = vjp_view(p_buf, {BH, bq_len, bk_len});
 
       SDPAVJPTileParams params{
@@ -1601,7 +1617,7 @@ void sdpa_vjp_blocked(
           s,
           d,
           ds_v,
-          k_sl,
+          (ds32 ? k_op : k_sl),
           dq_v,
           bq_len,
           D,
@@ -1614,7 +1630,7 @@ void sdpa_vjp_blocked(
           copies,
           bshape,
           sc_bs,
-          k_bs);
+          (ds32 ? k_op_bs : k_bs));
 
       array dk_v = vjp_view(dk_tile, {BH, bk_len, D});
       // dK = dS.T @ Q
@@ -1622,7 +1638,7 @@ void sdpa_vjp_blocked(
           s,
           d,
           ds_v,
-          q_sl,
+          (ds32 ? q_op : q_sl),
           dk_v,
           bk_len,
           D,
@@ -1635,7 +1651,7 @@ void sdpa_vjp_blocked(
           copies,
           bshape,
           sc_bs,
-          q_bs);
+          (ds32 ? q_op_bs : q_bs));
 
       array dv_v = vjp_view(dv_tile, {BH, bk_len, Dv});
       // dV = P.T @ dO
@@ -1659,9 +1675,39 @@ void sdpa_vjp_blocked(
           o_bs);
 
       // dQ[i0] += dQ_tile, dK[j0] += sum_G dK_tile, dV[j0] += sum_G dV_tile
-      run_reduce(dq_v, dq_acc, dq, bq_len, D, 1, qL, i0, BH, j0 != 0);
-      run_reduce(dk_v, dk_acc, dk, bk_len, D, G, kL, j0, BHk, kv_accum);
-      run_reduce(dv_v, dv_acc, dv, bk_len, Dv, G, kL, j0, BHk, kv_accum);
+      run_reduce(
+          dq_v,
+          dq_acc,
+          dq,
+          bq_len,
+          D,
+          1,
+          qL,
+          i0,
+          BH,
+          (j0 != 0 ? red_add_g : red_set_g));
+      run_reduce(
+          dk_v,
+          dk_acc,
+          dk,
+          bk_len,
+          D,
+          G,
+          kL,
+          j0,
+          BHk,
+          (kv_accum ? red_add_g : red_set_g));
+      run_reduce(
+          dv_v,
+          dv_acc,
+          dv,
+          bk_len,
+          Dv,
+          G,
+          kL,
+          j0,
+          BHk,
+          (kv_accum ? red_add : red_set));
 
       kv_accum = true;
     }
